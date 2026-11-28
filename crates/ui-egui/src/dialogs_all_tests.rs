@@ -2315,6 +2315,50 @@ fn offset_face_dialog_accepts_a_curved_display_triangle_hit() {
 }
 
 #[test]
+fn transform_face_accepts_a_curved_display_pick_and_disables_ok_for_invalid_fields() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":20,"body_name":"Cylinder"})).unwrap();
+    h.app.start("solid.transform_face");
+    h.frames(3);
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0), "a face is required");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let body = state.body("Cylinder").unwrap();
+    let index = body.body.face_at_point(Vec3::new(10.0, 0.0, 10.0)).unwrap().unwrap();
+    let mesh = body.mesh();
+    let triangle = mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(t, f)| if *f as usize == index { mesh.tri(t) } else { None }).unwrap();
+    let point = Vec3::from(annular_samples::triangle_centroid(triangle.map(|p| [p.x, p.y, p.z])));
+    assert_eq!(body.body.face_at_point(point).unwrap(), None);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Face { body: "Cylinder".into(), index, point });
+    h.frames(3);
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(1.0), "a curved pick and explicit zero motion are valid");
+    let base = h.app.dialog.as_ref().unwrap().clone();
+    let cmds = apply_commands(&h.app, &base).unwrap();
+    assert_eq!(cmds[0].1["body"], "Cylinder");
+    assert!(cmds[0].1.get("origin").is_none(), "the default pivot follows the picked face");
+    h.app.session.preview(&cmds).unwrap();
+    for invalid in ["empty length", "angle dimension", "zero axis", "pivot length"] {
+        let mut d = base.clone();
+        let Kind::TransformFace { translate, angle, axis, custom_axis, explicit_pivot, origin } = &mut d.kind else { panic!("expected face form") };
+        match invalid {
+            "empty length" => translate[1].clear(),
+            "angle dimension" => *angle = "5 mm".into(),
+            "zero axis" => {
+                *axis = 3;
+                *custom_axis = ["0"; 3].map(String::from);
+            }
+            _ => {
+                *explicit_pivot = true;
+                origin[0] = "bad_length".into();
+            }
+        }
+        h.app.dialog = Some(d);
+        h.frames(3);
+        assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0), "{invalid}");
+    }
+}
+
+#[test]
 fn draft_rejects_faces_from_different_bodies() {
     let h = Harness::new();
     let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
@@ -3090,6 +3134,37 @@ fn coil_keeps_face_placement_until_the_user_picks_an_axis() {
     d.pick(&h.app.session, pick.clone());
     assert_eq!(d.inputs[1].items, vec![pick]);
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["base"], pt(origin));
+}
+
+/// Coil from an end face: with the Axis field active, a click on a shaft's flat top takes the face
+/// itself (not a placement on it), fills Diameter with its round edge's, and the coil cut from
+/// there grooves the shaft's wall with the triangle section.
+#[test]
+fn coil_starts_from_a_picked_end_face_and_takes_its_diameter() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Shaft"})).unwrap();
+    h.app.start("solid.coil");
+    h.call("ui.dialogInput", json!({"index":1}));
+    h.frames(4);
+    h.step(&json!({"click":{"world":[5, 5, 40]}})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "Shaft"), "{:?}", d.inputs[1].items);
+    let Kind::Primitive { fields, .. } = &d.kind else { panic!("a coil dialog") };
+    assert_eq!(fields.iter().find(|(k, _)| *k == "diameter").map(|(_, v)| v.as_str()), Some("40 mm"));
+    d.extra.insert("section".into(), json!("triangle"));
+    d.extra.insert("reversed".into(), json!(true));
+    if let Kind::Primitive { operation, .. } = &mut d.kind {
+        *operation = OPS.iter().position(|o| *o == "cut").unwrap();
+    }
+    let d = h.app.dialog.as_ref().unwrap();
+    let commands = apply_commands(&h.app, d).unwrap();
+    let axis = &commands[0].1["axis"];
+    assert!(axis.get("face").is_some() || axis["type"] == "face", "the face is the reference: {axis}");
+    let before = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    let after = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(after < before, "the triangle groove cuts the shaft: {before} -> {after}");
 }
 
 #[test]
@@ -4379,4 +4454,89 @@ fn coil_plane_pick_replaces_the_previous_point_placement_and_clears_to_origin() 
         }
         assert_eq!(h.app.session.doc.to_json(), authored);
     }
+}
+
+/// Replacing a saved Coil placement must not leave an invisible base to restore on Clear.
+#[test]
+fn editing_a_coil_plane_then_clearing_profile_uses_the_origin() {
+    for boxed in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":50,"name":"Plane1"})).unwrap();
+        h.app
+            .run("solid.coil", json!({"name":"Coil","base":[7,8,9],"axis":[0,0,1],"diameter":40,"revolutions":2,"pitch":8,"section_size":3}))
+            .unwrap();
+        let feature = h.app.session.doc.find_feature("Coil").unwrap().id;
+        let authored = h.app.session.doc.to_json();
+        let mut d = for_feature(&h.app, feature, None).unwrap();
+        d.preview_enabled = false;
+        assert_eq!(coil_plane_coordinates(&h, &d.extra["base"]), [7.0, 8.0, 9.0]);
+        assert_eq!(coil_plane_coordinates(&h, &d.extra["axis"]), [0.0, 0.0, 1.0]);
+        for commands in [preview_commands(&h.app, &d).unwrap(), apply_commands(&h.app, &d).unwrap()] {
+            assert_eq!(commands[0].0, "timeline.redefine");
+            let p = &commands[0].1["params"];
+            assert_eq!(coil_plane_coordinates(&h, &p["base"]), [7.0, 8.0, 9.0], "an unchanged edit retains saved placement");
+            assert_eq!(coil_plane_coordinates(&h, &p["axis"]), [0.0, 0.0, 1.0]);
+        }
+        d.active = 0;
+        let plane = Sel::Plane { name: "Plane1".into() };
+        if boxed {
+            d.take_box(&h.app.session, vec![plane], false);
+        } else {
+            d.pick(&h.app.session, plane);
+        }
+        d.extra.insert("axis".into(), json!("Y"));
+        for commands in [preview_commands(&h.app, &d).unwrap(), apply_commands(&h.app, &d).unwrap()] {
+            let p = &commands[0].1["params"];
+            assert_eq!(coil_plane_coordinates(&h, &p["base"]), [0.0, 0.0, 50.0]);
+            assert_eq!(p["axis"], json!("Y"));
+        }
+        h.app.dialog = Some(d);
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:clear:Profile"}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(d.inputs[0].items.is_empty());
+        for commands in [preview_commands(&h.app, d).unwrap(), apply_commands(&h.app, d).unwrap()] {
+            assert_eq!(commands[0].0, "timeline.redefine");
+            let p = &commands[0].1["params"];
+            assert!(p.get("base").is_none(), "clearing the replacement plane must not resurrect the saved base, boxed={boxed}: {p}");
+            assert_eq!(p["axis"], json!("Y"), "typed Direction survives placement clearing");
+        }
+        assert_eq!(h.app.session.doc.to_json(), authored, "building preview and OK commands does not author a change");
+    }
+}
+
+/// An explicit Axis continues to supply its own origin after the edited Profile is cleared.
+#[test]
+fn editing_a_coil_plane_then_clearing_profile_keeps_the_explicit_axis() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":50,"name":"Plane1"})).unwrap();
+    h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[40,10,-20]},"name":"CoilAxis"})).unwrap();
+    h.app.run("solid.coil", json!({"name":"Coil","base":[7,8,9],"axis":[0,0,1],"diameter":40,"revolutions":2,"pitch":8,"section_size":3})).unwrap();
+    let feature = h.app.session.doc.find_feature("Coil").unwrap().id;
+    let authored = h.app.session.doc.to_json();
+    let mut d = for_feature(&h.app, feature, None).unwrap();
+    d.preview_enabled = false;
+    assert_eq!(coil_plane_coordinates(&h, &d.extra["base"]), [7.0, 8.0, 9.0]);
+    assert_eq!(coil_plane_coordinates(&h, &d.extra["axis"]), [0.0, 0.0, 1.0]);
+    d.active = 0;
+    d.pick(&h.app.session, Sel::Plane { name: "Plane1".into() });
+    d.active = 1;
+    d.pick(&h.app.session, Sel::Axis { name: "CoilAxis".into() });
+    h.app.dialog = Some(d);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:clear:Profile"}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.inputs[0].items.is_empty());
+    assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CoilAxis".into() }]);
+    for commands in [preview_commands(&h.app, d).unwrap(), apply_commands(&h.app, d).unwrap()] {
+        assert_eq!(commands[0].0, "timeline.redefine");
+        let p = &commands[0].1["params"];
+        assert_eq!(p["axis"], json!("CoilAxis"), "the explicit Axis remains linked");
+        assert_eq!(coil_plane_coordinates(&h, &p["base"]), [20.0, 10.0, -20.0]);
+    }
+    assert_eq!(h.app.session.doc.to_json(), authored);
 }
