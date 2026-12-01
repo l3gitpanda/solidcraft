@@ -15,6 +15,7 @@ use solidcraft_engine::io::vfs::PathScope;
 use solidcraft_mcp::Options;
 
 use crate::backend::Waits;
+use crate::fallback::{Fallback, Snapshot};
 use crate::http::{ReadError, Request, Response, read_request, reason, write_response};
 use crate::hub::Hub;
 use crate::library;
@@ -64,6 +65,9 @@ pub struct Config {
     pub folders: Vec<PathBuf>,
     pub options: Options,
     pub waits: Waits,
+    /// With no visible tab, calls run in a session of the server's own and the design is carried
+    /// between it and the tab (`fallback`). Off: such a call fails and names the address to open.
+    pub fallback: bool,
 }
 
 /// Whether `host` (a `Host` header, port and all) names this computer itself.
@@ -126,6 +130,8 @@ struct Shared {
     config: Config,
     site: Site,
     hub: Arc<Hub>,
+    /// The server's own session, when calls may run there.
+    fallback: Option<Arc<Fallback>>,
     sessions: Sessions,
     connections: AtomicUsize,
 }
@@ -144,15 +150,17 @@ impl Relay {
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         let hub = Arc::new(Hub::default());
         let url = config.url.clone().unwrap_or_else(|| format!("http://{address}/"));
+        let fallback = config.fallback.then(|| Arc::new(Fallback::new(hub.clone(), config.folders.clone(), config.waits.file, config.waits.step)));
         let sessions = Sessions::new(Settings {
             hub: hub.clone(),
+            fallback: fallback.clone(),
             url,
             scope: config.scope.clone(),
             folders: config.folders.clone(),
             options: config.options,
             waits: config.waits,
         });
-        Ok(Relay { listener, shared: Arc::new(Shared { config, site, hub, sessions, connections: AtomicUsize::new(0) }) })
+        Ok(Relay { listener, shared: Arc::new(Shared { config, site, hub, fallback, sessions, connections: AtomicUsize::new(0) }) })
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
@@ -214,6 +222,14 @@ fn ping_tabs(hub: &Hub) {
 }
 
 impl Shared {
+    /// Carry the agents' design to tab `tab` if it is in the server's session, from a thread of
+    /// its own: the link goes on reading the tab's answers meanwhile.
+    fn offer(&self, tab: u64) {
+        if let Some(fallback) = self.fallback.clone().filter(|_| self.hub.carries(tab)) {
+            let _ = std::thread::Builder::new().name("tab-offer".into()).spawn(move || fallback.offer(tab));
+        }
+    }
+
     fn connection(&self, stream: TcpStream) {
         let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -253,6 +269,10 @@ impl Shared {
             "/mcp-link/status" => {
                 let mut status = self.hub.status();
                 status["sessions"] = json!(self.sessions.count());
+                // Where the agents' design is: in a tab, in the server's own session, or nowhere yet.
+                if let Some(fallback) = &self.fallback {
+                    status["design"] = fallback.status();
+                }
                 write_response(output, &Response::json(200, &status).with("Cache-Control", "no-store"), head_only)
             }
             "/healthz" => write_response(output, &Response::text(200, "ok").with("Cache-Control", "no-store"), head_only),
@@ -296,12 +316,19 @@ impl Shared {
         }
         let version = hello.get("version").and_then(Value::as_str).unwrap_or_default().chars().take(64).collect();
         let hidden = hello.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+        let carries = self.fallback.is_some() && hello.get("carry").and_then(Value::as_bool).unwrap_or(false);
         let writer = Arc::new(Mutex::new(output.try_clone()?));
-        let tab = self.hub.attach(writer.clone(), version, hidden);
+        let tab = self.hub.attach(writer.clone(), version, hidden, carries);
         let send = |frame: &dyn Fn(&mut TcpStream) -> std::io::Result<()>| frame(&mut writer.lock().unwrap_or_else(PoisonError::into_inner));
         let served = (|| {
-            // With the agent's designs, for the tab's Home page (`library`).
-            send(&|socket| ws::write_text(socket, &library::welcome(tab, &self.config.folders).to_string()))?;
+            // With the agent's designs, for the tab's Home page (`library`); and whether the tab is
+            // to send its design as it changes (`fallback`).
+            let mut welcome = library::welcome(tab, &self.config.folders);
+            if self.fallback.is_some() {
+                welcome["welcome"]["carry"] = json!(true);
+            }
+            send(&|socket| ws::write_text(socket, &welcome.to_string()))?;
+            self.offer(tab);
             input.get_ref().set_read_timeout(Some(TAB_SILENCE))?;
             let uploads = library::Uploads::default();
             loop {
@@ -312,6 +339,13 @@ impl Shared {
                             self.hub.deliver(tab, id, message);
                         } else if let Some(hidden) = message.get("hidden").and_then(Value::as_bool) {
                             self.hub.set_hidden(tab, hidden);
+                            if !hidden {
+                                self.offer(tab);
+                            }
+                        } else if let Some(snapshot) = message.get("snapshot").and_then(Snapshot::from_message) {
+                            if let Some(fallback) = &self.fallback {
+                                fallback.keep_snapshot(tab, snapshot);
+                            }
                         } else if let Some(path) = message.get("fetch").and_then(|f| f.get("path")).and_then(Value::as_str) {
                             // A design opened from Home: sent from a thread of its own, so the
                             // link goes on reading the tab's answers meanwhile.

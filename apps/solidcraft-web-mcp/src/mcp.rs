@@ -20,6 +20,7 @@ use solidcraft_engine::io::vfs::PathScope;
 use solidcraft_mcp::Options;
 
 use crate::backend::{TabBackend, Waits};
+use crate::fallback::{Fallback, Switch};
 use crate::http::{Request, Response, head, write_response};
 use crate::hub::Hub;
 
@@ -57,6 +58,8 @@ struct Session {
 /// What every session's server is made with.
 pub struct Settings {
     pub hub: Arc<Hub>,
+    /// The server's own session, when calls may run there.
+    pub fallback: Option<Arc<Fallback>>,
     /// Where a person opens the app (for errors that ask them to).
     pub url: String,
     /// The folders the agent's files are confined to.
@@ -128,6 +131,7 @@ impl Sessions {
             cancel: cancel.clone(),
             current: current.clone(),
             hub: self.settings.hub.clone(),
+            fallback: self.settings.fallback.clone(),
             url: self.settings.url.clone(),
             scope: self.settings.scope.clone(),
             folders: self.settings.folders.clone(),
@@ -277,6 +281,7 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     current: Arc<Mutex<Vec<Value>>>,
     hub: Arc<Hub>,
+    fallback: Option<Arc<Fallback>>,
     url: String,
     scope: Option<PathScope>,
     folders: Vec<std::path::PathBuf>,
@@ -289,14 +294,17 @@ impl Worker {
         // Where the notifications of the message being handled go.
         let events: Arc<Mutex<Option<Sender<Event>>>> = Arc::default();
         let notifier = events.clone();
-        let backend = TabBackend::new(self.hub, self.url, self.cancel.clone()).with_waits(self.waits).with_folders(self.folders);
-        let mut server = solidcraft_mcp::Server::new(Box::new(backend)).with_path_scope(self.scope).with_options(self.options).with_notifier(
-            Arc::new(move |note| {
+        let tab = TabBackend::new(self.hub, self.url.clone(), self.cancel.clone()).with_waits(self.waits).with_folders(self.folders);
+        let backend: Box<dyn solidcraft_mcp::Backend> = match self.fallback {
+            Some(fallback) => Box::new(Switch::new(tab, fallback, self.url)),
+            None => Box::new(tab),
+        };
+        let mut server =
+            solidcraft_mcp::Server::new(backend).with_path_scope(self.scope).with_options(self.options).with_notifier(Arc::new(move |note| {
                 if let Some(events) = lock(&notifier).as_ref() {
                     let _ = events.send(Event::Notification(note));
                 }
-            }),
-        );
+            }));
         // Until the session's sender is dropped: closed, or given way to a newer one.
         while let Ok(job) = self.inbox.recv() {
             self.queued.fetch_sub(1, Ordering::Relaxed);

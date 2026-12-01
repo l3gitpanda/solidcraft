@@ -49,6 +49,7 @@ fn relay_with(change: impl FnOnce(&mut Config)) -> Fixture {
             file: Duration::from_secs(10),
             step: Duration::from_millis(10),
         },
+        fallback: true,
     };
     change(&mut config);
     let relay = Relay::bind(config).unwrap();
@@ -211,10 +212,19 @@ struct FakeTab {
     also_lists: Arc<Mutex<Vec<String>>>,
     /// Paths it lists but then fails to hand over.
     unreadable: Arc<Mutex<Vec<String>>>,
+    /// The designs it was sent to open (`{"adopt"}`), as sent.
+    adopted: Arc<Mutex<Vec<Value>>>,
+    /// Where it writes, one message at a time.
+    output: Arc<Mutex<TcpStream>>,
 }
 
 /// Open the link's WebSocket as a page served by the relay would, and say hello.
 fn link(addr: SocketAddr, token: Option<&str>, origin: Option<String>) -> Result<(TcpStream, BufReader<TcpStream>), String> {
+    link_saying(addr, token, origin, json!({}))
+}
+
+/// [`link`], with more said in the hello (`{"carry": true}`).
+fn link_saying(addr: SocketAddr, token: Option<&str>, origin: Option<String>, more: Value) -> Result<(TcpStream, BufReader<TcpStream>), String> {
     let stream = TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let mut output = stream.try_clone().unwrap();
@@ -237,17 +247,31 @@ fn link(addr: SocketAddr, token: Option<&str>, origin: Option<String>) -> Result
         }
     }
     assert!(accepted, "the handshake's accept key");
-    write_client_text(&mut output, &json!({"hello": {"token": token, "version": "9.9.9", "hidden": false}}).to_string()).unwrap();
+    let mut hello = json!({"token": token, "version": "9.9.9", "hidden": false});
+    for (key, value) in more.as_object().into_iter().flatten() {
+        hello[key] = value.clone();
+    }
+    write_client_text(&mut output, &json!({"hello": hello}).to_string()).unwrap();
     Ok((output, input))
 }
 
 impl FakeTab {
     /// Link a tab that answers control requests with `handler`.
-    fn link(fixture: &Fixture, mut handler: Handler) -> FakeTab {
-        let (socket, mut input) = link(fixture.addr, Some(TOKEN), Some(format!("http://{}", fixture.addr))).unwrap();
+    fn link(fixture: &Fixture, handler: Handler) -> FakeTab {
+        FakeTab::link_saying(fixture, handler, json!({}))
+    }
+
+    /// A tab of the app as it is now: it sends its design as it changes and opens one it is sent.
+    fn carrying(fixture: &Fixture, handler: Handler) -> FakeTab {
+        FakeTab::link_saying(fixture, handler, json!({"carry": true}))
+    }
+
+    fn link_saying(fixture: &Fixture, mut handler: Handler, more: Value) -> FakeTab {
+        let (socket, mut input) = link_saying(fixture.addr, Some(TOKEN), Some(format!("http://{}", fixture.addr)), more).unwrap();
         let (opcode, welcome) = read_server_frame(&mut input).unwrap();
         assert_eq!(opcode, 1);
         assert!(serde_json::from_slice::<Value>(&welcome).unwrap()["welcome"]["tab"].is_u64());
+        let output = Arc::new(Mutex::new(socket.try_clone().unwrap()));
         let tab = FakeTab {
             socket,
             files: Files::default(),
@@ -255,10 +279,11 @@ impl FakeTab {
             written: Arc::default(),
             also_lists: Arc::default(),
             unreadable: Arc::default(),
+            adopted: Arc::default(),
+            output: output.clone(),
         };
-        let (files, seen, written, also_lists, unreadable) =
-            (tab.files.clone(), tab.seen.clone(), tab.written.clone(), tab.also_lists.clone(), tab.unreadable.clone());
-        let output = Arc::new(Mutex::new(tab.socket.try_clone().unwrap()));
+        let (files, seen, written, also_lists, unreadable, adopted) =
+            (tab.files.clone(), tab.seen.clone(), tab.written.clone(), tab.also_lists.clone(), tab.unreadable.clone(), tab.adopted.clone());
         std::thread::spawn(move || {
             let reply = |output: &Arc<Mutex<TcpStream>>, mut reply: Value, id: &Value| {
                 reply["id"] = id.clone();
@@ -277,6 +302,9 @@ impl FakeTab {
                         if message.get("fs").is_some() {
                             let answer = file_reply(&files, &written, &also_lists, &unreadable, &message);
                             reply(&output, answer, &id);
+                        } else if let Some(adopt) = message.get("adopt") {
+                            adopted.lock().unwrap().push(adopt.clone());
+                            reply(&output, json!({"ok": true, "result": {"replaced": !adopt["replace"].is_null()}}), &id);
                         } else if let Some(method) = message["method"].as_str() {
                             seen.lock().unwrap().push((method.to_string(), message["params"].clone()));
                             match handler(method, &message["params"], &files) {
@@ -313,6 +341,11 @@ impl FakeTab {
             .filter(|(method, _)| method == "engine.execute")
             .filter_map(|(_, p)| p["command"].as_str().map(str::to_string))
             .collect()
+    }
+
+    /// Send the relay a message, as the tab's link does on its own.
+    fn tell(&self, message: Value) {
+        write_client_text(&mut *self.output.lock().unwrap(), &message.to_string()).unwrap();
     }
 
     /// Close the tab, as a person closing or reloading it does.
@@ -407,7 +440,7 @@ fn the_app_its_health_and_the_link_status_are_served() {
     assert_eq!(get(fixture.addr, "/missing.js").status, 404);
     assert_eq!(get(fixture.addr, "/healthz").text(), "ok\n");
     assert_eq!(send(fixture.addr, "POST / HTTP/1.1", b"x").status, 405);
-    assert_eq!(status(fixture.addr), json!({"tabs": 0, "active": null, "running": 0, "sessions": 0}));
+    assert_eq!(status(fixture.addr), json!({"tabs": 0, "active": null, "running": 0, "sessions": 0, "design": null}));
     let tab = FakeTab::plain(&fixture);
     let linked = status(fixture.addr);
     assert_eq!((&linked["tabs"], &linked["active"]["version"], &linked["active"]["hidden"]), (&json!(1), &json!("9.9.9"), &json!(false)));
@@ -478,6 +511,7 @@ fn a_relay_open_to_a_network_must_have_a_token() {
         folders: Vec::new(),
         options: solidcraft_mcp::Options::default(),
         waits: Waits::default(),
+        fallback: true,
     };
     assert!(config("0.0.0.0:8080", None).check().unwrap_err().contains("SOLIDCRAFT_WEB_MCP_TOKEN"));
     assert!(config("0.0.0.0:8080", Some("short")).check().unwrap_err().contains("at least"));
@@ -573,8 +607,11 @@ fn a_tool_call_runs_in_the_tab_and_its_result_comes_back() {
 }
 
 #[test]
-fn without_a_tab_a_call_says_where_to_open_the_app() {
-    let fixture = relay_with(|config| config.url = Some("https://cad.example/".into()));
+fn tab_only_without_a_tab_a_call_says_where_to_open_the_app() {
+    let fixture = relay_with(|config| {
+        config.url = Some("https://cad.example/".into());
+        config.fallback = false;
+    });
     let mut client = Client::open(fixture.addr);
     let result = client.call("execute", json!({"command": "solid.box"}));
     assert!(failed(&result), "{result}");
@@ -956,4 +993,146 @@ fn a_design_saved_from_home_is_not_written_again_by_the_next_call() {
     client.call("execute", json!({"command": "solid.box"}));
     assert_eq!(tab.commands(), ["solid.box"]);
     assert_eq!(std::fs::read_to_string(&design).unwrap(), "changed on disk since");
+}
+
+/// A design with a 30 x 20 x 10 box in it, as a tab would send it: the design file's text.
+fn box_design() -> String {
+    let mut session = solidcraft_engine::Session::default();
+    session.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10})).unwrap();
+    String::from_utf8(solidcraft_engine::io::write_design(&session.design()).unwrap()).unwrap()
+}
+
+/// The features of a design file's text.
+fn features(text: &str) -> usize {
+    solidcraft_engine::io::read_design(text.as_bytes()).unwrap().features.len()
+}
+
+#[test]
+fn with_no_tab_a_call_runs_in_the_servers_own_session_and_the_design_moves_to_the_next_tab() {
+    let fixture = relay();
+    let mut client = Client::open(fixture.addr);
+    let made = client.call("execute", json!({"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10}}));
+    assert!(!failed(&made), "{made}");
+    assert!(text(&made).contains("server's own session"), "the agent is told where it ran: {made}");
+    let measured = text(&client.call("measure", json!({})));
+    assert!(measured.contains("6000"), "{measured}");
+    assert_eq!(status(fixture.addr)["design"], "server");
+
+    // A person opens the app: the design is carried to their tab at once, and Home is closed.
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    until("the design to reach the tab", || !tab.adopted.lock().unwrap().is_empty());
+    let adopted = tab.adopted.lock().unwrap()[0].clone();
+    assert_eq!(features(adopted["text"].as_str().unwrap()), 1, "{adopted}");
+    assert!(adopted["replace"].is_null(), "nothing of the tab's own gives way: {adopted}");
+    assert_eq!(adopted["dirty"], true, "never saved");
+    until("Home to be closed", || tab.seen.lock().unwrap().iter().any(|(m, p)| m == "ui.home" && p == &json!({"open": false})));
+    assert_eq!(status(fixture.addr)["design"], "tab");
+
+    // Calls go to the tab now, and it is not sent the design again.
+    assert!(!failed(&client.call("execute", json!({"command": "solid.box"}))));
+    assert_eq!(tab.commands(), ["solid.box"]);
+    assert_eq!(tab.adopted.lock().unwrap().len(), 1);
+    assert_eq!(tab.seen.lock().unwrap().iter().filter(|(m, _)| m == "ui.home").count(), 1, "Home is closed once");
+}
+
+#[test]
+fn a_hidden_tab_leaves_its_design_to_the_server_and_takes_it_back_changed() {
+    let fixture = relay();
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    let mut client = Client::open(fixture.addr);
+    assert!(!failed(&client.call("execute", json!({"command": "solid.box"}))));
+    // The tab's design as it stands, then the person hides the tab.
+    tab.tell(json!({"snapshot": {"uid": 4, "revision": 9, "dirty": true, "path": "/opfs/bracket.sc", "text": box_design()}}));
+    tab.tell(json!({"hidden": true}));
+    until("the tab to be hidden", || status(fixture.addr)["active"]["hidden"] == true);
+    let before = tab.seen.lock().unwrap().len();
+    let measured = client.call("measure", json!({}));
+    assert!(text(&measured).contains("6000"), "the server's session took the tab's design: {measured}");
+    assert!(text(&measured).contains("server's own session"), "{measured}");
+    let changed = client.call("execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}));
+    assert!(!failed(&changed), "{changed}");
+    assert_eq!(tab.seen.lock().unwrap().len(), before, "nothing was sent to the hidden tab");
+    assert_eq!(status(fixture.addr)["design"], "server");
+
+    // Shown again: it gets the design back, in place of its copy as it left it, kept where it was.
+    tab.tell(json!({"hidden": false}));
+    until("the design to come back", || !tab.adopted.lock().unwrap().is_empty());
+    let adopted = tab.adopted.lock().unwrap()[0].clone();
+    assert_eq!(features(adopted["text"].as_str().unwrap()), 2, "{adopted}");
+    assert_eq!(adopted["replace"], json!({"uid": 4, "revision": 9}));
+    assert_eq!(adopted["path"], "/opfs/bracket.sc", "the browser's own place stays the design's");
+    assert_eq!(adopted["dirty"], true);
+    until("the design to be in the tab", || status(fixture.addr)["design"] == "tab");
+}
+
+#[test]
+fn a_tab_shown_again_with_nothing_changed_in_the_server_keeps_its_own_copy() {
+    let fixture = relay();
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    let mut client = Client::open(fixture.addr);
+    assert!(!failed(&client.call("execute", json!({"command": "solid.box"}))));
+    tab.tell(json!({"snapshot": {"uid": 4, "revision": 9, "dirty": false, "path": null, "text": box_design()}}));
+    tab.tell(json!({"hidden": true}));
+    until("the tab to be hidden", || status(fixture.addr)["active"]["hidden"] == true);
+    // Only looked at, in the server: the tab's copy is still the design.
+    assert!(text(&client.call("measure", json!({}))).contains("6000"));
+    tab.tell(json!({"hidden": false}));
+    until("the tab to be shown", || status(fixture.addr)["active"]["hidden"] == false);
+    assert!(!failed(&client.call("execute", json!({"command": "solid.box"}))));
+    assert_eq!(tab.commands(), ["solid.box", "solid.box"], "the call went to the tab");
+    assert!(tab.adopted.lock().unwrap().is_empty(), "nothing was sent back: {:?}", tab.adopted.lock().unwrap());
+}
+
+#[test]
+fn a_design_too_large_to_carry_keeps_the_calls_waiting_for_its_tab() {
+    let fixture = relay();
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    let mut client = Client::open(fixture.addr);
+    assert!(!failed(&client.call("execute", json!({"command": "solid.box"}))));
+    tab.tell(json!({"snapshot": {"uid": 4, "revision": 9, "dirty": false, "path": null, "text": null}}));
+    tab.tell(json!({"hidden": true}));
+    until("the tab to be hidden", || status(fixture.addr)["active"]["hidden"] == true);
+    let refused = client.call("measure", json!({}));
+    assert!(failed(&refused) && text(&refused).contains("too large"), "{refused}");
+}
+
+#[test]
+fn a_tab_of_an_older_app_is_driven_as_before_and_never_sent_a_design() {
+    let fixture = relay();
+    let mut client = Client::open(fixture.addr);
+    let made = client.call("execute", json!({"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10}}));
+    assert!(!failed(&made) && text(&made).contains("server's own session"), "ran in the server: {made}");
+    let tab = FakeTab::plain(&fixture);
+    assert!(!failed(&client.call("execute", json!({"command": "solid.box"}))));
+    assert_eq!(tab.commands(), ["solid.box"]);
+    assert!(tab.adopted.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_first_call_with_the_tab_hidden_starts_from_the_design_it_shows() {
+    let fixture = relay();
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    // A person opens a design and hides the tab before any agent has called.
+    tab.tell(json!({"snapshot": {"uid": 2, "revision": 5, "dirty": false, "path": null, "text": box_design()}}));
+    tab.tell(json!({"hidden": true}));
+    until("the tab to be hidden", || status(fixture.addr)["active"]["hidden"] == true);
+    let mut client = Client::open(fixture.addr);
+    let measured = client.call("measure", json!({}));
+    assert!(text(&measured).contains("6000"), "{measured}");
+}
+
+#[test]
+fn a_design_sent_as_a_container_is_read_and_one_holding_binary_data_goes_back_as_one() {
+    let fixture = relay();
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    let mut client = Client::open(fixture.addr);
+    assert!(!failed(&client.call("execute", json!({"command": "solid.box"}))));
+    let doc = solidcraft_engine::io::read_design(box_design().as_bytes()).unwrap();
+    let container = solidcraft_engine::io::write_design_container(&doc).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(&container);
+    tab.tell(json!({"snapshot": {"uid": 4, "revision": 9, "dirty": false, "path": null, "data": data}}));
+    tab.tell(json!({"hidden": true}));
+    until("the tab to be hidden", || status(fixture.addr)["active"]["hidden"] == true);
+    let measured = client.call("measure", json!({}));
+    assert!(text(&measured).contains("6000"), "{measured}");
 }

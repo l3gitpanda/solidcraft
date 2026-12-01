@@ -3,7 +3,9 @@
 `solidcraft-web-mcp` (in `apps/solidcraft-web-mcp`) serves the web app and lets an MCP client
 drive the design open in a browser tab. An agent calls the same tools as with
 `solidcraft-cli mcp` ([mcp.md](mcp.md)); each call runs in the tab's own engine and is drawn by
-that computer's GPU, so a person watches the model being built, live, in their browser.
+that computer's GPU, so a person watches the model being built, live, in their browser. With no
+tab open, the server runs the calls itself and hands the design to the next tab that opens
+([With no tab open](#with-no-tab-open)).
 
 This is an addition of this fork; upstream SolidCraft has no MCP link for the web app.
 
@@ -95,6 +97,7 @@ options; each has an environment variable:
 | `--url URL` | `SOLIDCRAFT_WEB_MCP_URL` | Where people open the app, for messages |
 | `--allow-origin ORIGIN` | `SOLIDCRAFT_WEB_MCP_ORIGINS` (comma-separated) | Origins allowed besides the server's own |
 | `--open-link` | `SOLIDCRAFT_WEB_MCP_OPEN_LINK=1` | Tabs link without the token |
+| `--tab-only` | `SOLIDCRAFT_WEB_MCP_TAB_ONLY=1` | With no visible tab, calls fail instead of running in the server |
 | | `SOLIDCRAFT_WEB_MCP_TOKEN` | The token; required when listening beyond this computer |
 
 ## Who may connect
@@ -148,21 +151,47 @@ and one gone from the disk leaves the list the next time the tab links.
 The tab remembers the server's folders between visits, so those entries stay listed while it
 links again.
 
+## With no tab open
+
+Agents do not need a browser. While no tab is linked, or the browser has paused the one that is
+(a background tab, a minimised window), each call runs in a headless session inside the server,
+the same engine `solidcraft-cli mcp --headless` runs, and every tool result says so. Its images
+are drawn by the server's CPU, and the server does the modelling work.
+
+The design follows the agents between the tab and the server:
+
+- **Tab to server.** A tab sends the server its design (the one shown) every time it changes,
+  your own edits included. When a call has to run in the server, it starts from that copy, kept
+  where the tab kept it.
+- **Server to tab.** When a tab is shown again, or one is opened, and the design changed in the
+  server meanwhile, the tab opens it at once as a design of its own, and the Home page closes.
+  The tab's own copy, if it is still the design shown and unchanged since it left, is closed in
+  its favour; anything else stays open. If nothing changed in the server, the tab keeps its own
+  copy, undo history and all.
+
+Undo history stays where it was made: work done in the server arrives in the tab as one
+opened design. A design too large to send (over 48 MiB as a file) cannot move to the server:
+calls then fail and ask for its tab to be brought to the front. A tab of an older build of the
+app (a cached page) sends nothing and opens nothing; reload it to pick up the new one.
+
+`curl http://localhost:8080/mcp-link/status` shows where the design is (`"design"`: `"tab"` or
+`"server"`). `--tab-only` turns all of this off: then a call with no visible tab fails and names
+the address to open, as before.
+
 ## What to expect
 
-- **Keep the tab visible.** A browser pauses a hidden tab (a background tab, a minimised
-  window), and requests wait until it is shown again. A window of its own is enough; it need
-  not have the focus. A tool result says so when the linked tab is hidden.
+- **The tab need not stay open, but watch it visible.** A browser pauses a hidden tab, so while
+  yours is hidden the calls run in the server instead ([above](#with-no-tab-open)); show it again
+  to see the result.
 - **The first call leaves the Home page.** The app starts on Home, which covers the design; the
   first call to reach a tab closes it, so you see what is being built. After that Home is yours
   to open and close.
 - **One tab is driven:** the one that linked last. Opening the app in a second window moves the
-  agents to it; closing it moves them back. A call already running stays with the tab it began
-  in, files and all.
-- **No tab, no call.** With no tab linked, a tool call fails at once with a message that names
-  the address to open. Nothing runs headless in the server.
+  agents, and their design, to it; closing it moves them back. A call already running stays with
+  the tab it began in, files and all.
 - **A reload ends the session in the tab.** A request running then is lost, and the tool says
-  so; the design is whatever the browser restores.
+  so. The reloaded tab is sent the agents' design afresh on the next call, beside whatever the
+  browser restores.
 - **Long requests.** A call still running after four minutes returns `still running:`; the
   `pending` tool waits for its result, as with the desktop app. A request cannot be cancelled
   once the tab has it: the page has one thread.
@@ -173,8 +202,8 @@ links again.
 
 The addition is contained so that merging upstream stays easy:
 
-- new: `apps/solidcraft-web-mcp/` (the server), `apps/solidcraft-web/src/mcp_link.rs` (the tab's
-  side), `packaging/docker/Dockerfile.mcp` and its `.dockerignore`, `packaging/docker/compose.mcp.yaml`,
+- new: `apps/solidcraft-web-mcp/` (the server, with its own session in `src/fallback.rs`),
+  `apps/solidcraft-web/src/mcp_link.rs` (the tab's side), `packaging/docker/Dockerfile.mcp` and its `.dockerignore`, `packaging/docker/compose.mcp.yaml`,
   `.github/workflows/fork-upstream-sync.yml` and `scripts/fork/` (the nightly sync, below),
   `.github/workflows/fork-image.yml` and `packaging/docker/smoke-test-mcp.sh` (the image), this
   page;
