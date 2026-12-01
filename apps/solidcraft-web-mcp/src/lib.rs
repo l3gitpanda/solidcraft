@@ -13,6 +13,7 @@
 
 pub mod backend;
 pub mod cli;
+pub mod fallback;
 pub mod http;
 pub mod hub;
 pub mod library;

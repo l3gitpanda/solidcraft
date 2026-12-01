@@ -10,7 +10,7 @@ use crate::server::Config;
 pub const USAGE: &str = "\
 solidcraft-web-mcp: serve the SolidCraft web app, with MCP over HTTP for the tab a person has open (docs/web-mcp.md)
 
-  solidcraft-web-mcp [--site DIR] [--listen ADDR:PORT] [--data DIR]... [--url URL] [--allow-origin ORIGIN]... [--open-link] [--compact] [--structured]
+  solidcraft-web-mcp [--site DIR] [--listen ADDR:PORT] [--data DIR]... [--url URL] [--allow-origin ORIGIN]... [--open-link] [--tab-only] [--compact] [--structured]
   solidcraft-web-mcp --healthcheck [--listen ADDR:PORT]
 
   --site DIR            the built web app (trunk build --release in apps/solidcraft-web); default dist/web
@@ -19,12 +19,15 @@ solidcraft-web-mcp: serve the SolidCraft web app, with MCP over HTTP for the tab
   --url URL             where people open the app, for the messages that ask them to; default http://ADDR:PORT/
   --allow-origin ORIGIN an origin allowed besides the server's own, such as https://cad.example, for a proxy that changes Host
   --open-link           tabs link without the token (behind a proxy that signs people in itself)
+  --tab-only            with no visible tab, a call fails and names the address to open; by default it runs in a
+                        session of the server's own, and the design moves to the tab when one is opened
   --compact, --structured   as solidcraft-cli mcp takes them
   --healthcheck         ask the server listening at --listen whether it is up; exit 0 when it is
 
 Environment (a flag wins): SOLIDCRAFT_WEB_MCP_TOKEN (required unless listening on this computer only; at least 32 characters,
 for example `openssl rand -hex 32`), SOLIDCRAFT_WEB_MCP_SITE, SOLIDCRAFT_WEB_MCP_LISTEN, SOLIDCRAFT_WEB_MCP_DATA,
-SOLIDCRAFT_WEB_MCP_URL, SOLIDCRAFT_WEB_MCP_ORIGINS (comma-separated), SOLIDCRAFT_WEB_MCP_OPEN_LINK=1.
+SOLIDCRAFT_WEB_MCP_URL, SOLIDCRAFT_WEB_MCP_ORIGINS (comma-separated), SOLIDCRAFT_WEB_MCP_OPEN_LINK=1,
+SOLIDCRAFT_WEB_MCP_TAB_ONLY=1.
 
 MCP clients connect to http://ADDR:PORT/mcp with `Authorization: Bearer <token>`. A tab links itself when opened at
 URL#mcp-token=<token> once; the browser remembers the token after that.
@@ -45,7 +48,7 @@ pub fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Co
     let env = |name: &str| env(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (mut site, mut listen, mut url) = (None, None, None);
     let (mut data, mut origins): (Vec<PathBuf>, Vec<String>) = (Vec::new(), Vec::new());
-    let (mut open_link, mut healthcheck) = (false, false);
+    let (mut open_link, mut tab_only, mut healthcheck) = (false, false, false);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut value = || rest.next().cloned().ok_or_else(|| format!("{arg} needs a value"));
@@ -56,6 +59,7 @@ pub fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Co
             "--url" => url = Some(value()?),
             "--allow-origin" => origins.push(value()?),
             "--open-link" => open_link = true,
+            "--tab-only" => tab_only = true,
             "--healthcheck" => healthcheck = true,
             "-h" | "--help" => return Ok(Command::Help),
             // Read by `Options::from_args_and_env` below.
@@ -74,8 +78,9 @@ pub fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Co
     if let Some(bad) = origins.iter().find(|o| !o.starts_with("http://") && !o.starts_with("https://") || o.trim_end_matches('/') != o.as_str()) {
         return Err(format!("an allowed origin is a scheme and a host with no path, such as https://cad.example, not `{bad}`"));
     }
-    let open_link =
-        open_link || env("SOLIDCRAFT_WEB_MCP_OPEN_LINK").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let yes = |name: &str| env(name).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let open_link = open_link || yes("SOLIDCRAFT_WEB_MCP_OPEN_LINK");
+    let tab_only = tab_only || yes("SOLIDCRAFT_WEB_MCP_TAB_ONLY");
     let config = Config {
         listen,
         site: site.or_else(|| env("SOLIDCRAFT_WEB_MCP_SITE")).unwrap_or_else(|| "dist/web".to_string()).into(),
@@ -88,6 +93,7 @@ pub fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Co
         folders: Vec::new(),
         options: Options::from_args_and_env(args)?,
         waits: Waits::default(),
+        fallback: !tab_only,
     };
     config.check()?;
     Ok(Command::Serve { config: Box::new(config), data })
@@ -109,6 +115,7 @@ mod tests {
             ("127.0.0.1:8080", Some("dist/web"), None, false)
         );
         assert!(data.is_empty());
+        assert!(config.fallback, "with no visible tab, calls run in the server's own session unless asked not to");
         let token = "t".repeat(32);
         let env = |name: &str| match name {
             "SOLIDCRAFT_WEB_MCP_TOKEN" => Some(token.clone()),
@@ -116,6 +123,7 @@ mod tests {
             "SOLIDCRAFT_WEB_MCP_DATA" => Some("/data".into()),
             "SOLIDCRAFT_WEB_MCP_ORIGINS" => Some("https://cad.example, https://other.example".into()),
             "SOLIDCRAFT_WEB_MCP_OPEN_LINK" => Some("1".into()),
+            "SOLIDCRAFT_WEB_MCP_TAB_ONLY" => Some("yes".into()),
             _ => None,
         };
         let Command::Serve { config, data } = parse(&args(&["--site", "/srv/site", "--data", "/a", "--data", "/b", "--compact"]), env).unwrap()
@@ -126,6 +134,9 @@ mod tests {
         assert_eq!(data, vec![PathBuf::from("/a"), PathBuf::from("/b")], "--data replaces the variable");
         assert_eq!(config.origins, vec!["https://cad.example", "https://other.example"]);
         assert!(config.open_link && config.options.compact && config.token.is_some());
+        assert!(!config.fallback);
+        let Command::Serve { config, .. } = parse(&args(&["--tab-only"]), |_| None).unwrap() else { panic!("serve") };
+        assert!(!config.fallback);
     }
 
     #[test]

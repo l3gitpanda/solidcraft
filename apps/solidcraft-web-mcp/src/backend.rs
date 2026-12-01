@@ -272,8 +272,23 @@ impl TabBackend {
         }
     }
 
-    /// Send `method` to the tab and wait for its result, with its files copied around it.
-    fn forward(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    /// Whether a request of an earlier call is still running in a tab: the next call waits for it
+    /// there first.
+    pub fn waiting(&self) -> bool {
+        self.outstanding.is_some()
+    }
+
+    /// [`Backend::call`], to tab `tab` rather than the one driven when the call is sent.
+    pub fn call_on(&mut self, tab: u64, method: &str, params: Value) -> Result<Value, String> {
+        match method {
+            m if m.starts_with("control.") => self.call(method, params),
+            _ => self.forward(Some(tab), method, params),
+        }
+    }
+
+    /// Send `method` to the tab (`tab`, else the one driven) and wait for its result, with its
+    /// files copied around it.
+    fn forward(&mut self, tab: Option<u64>, method: &str, params: Value) -> Result<Value, String> {
         self.settle_earlier()?;
         let what = control_pending::describe(method, &params);
         let syncs = touches_files(method);
@@ -282,7 +297,7 @@ impl TabBackend {
         hub.absorb(&mut synced);
         // The tab driven now is this call's tab to its end: its files go there, its request runs
         // there and its files come back from there, whatever links meanwhile.
-        let Some(tab) = self.hub.active() else { return Err(no_tab(&self.url)) };
+        let Some(tab) = tab.or_else(|| self.hub.active()) else { return Err(no_tab(&self.url)) };
         // The app starts on its Home page, which covers the design. The first call to reach a tab
         // closes that page, so a person watching sees what is built; after that it is theirs to
         // open again. The tab runs its requests in order, so the answer is not waited for.
@@ -336,7 +351,7 @@ impl Backend for TabBackend {
             // No request level is checked in the tab, and plugins' tools are not looked up there.
             "control.capabilities" => Ok(json!({"param_check": [], "plugin_tools": false})),
             "control.cancel" => Err("cannot be cancelled: the browser tab runs each request to its end on the page's one thread".into()),
-            _ => self.forward(method, params),
+            _ => self.forward(None, method, params),
         }
     }
 

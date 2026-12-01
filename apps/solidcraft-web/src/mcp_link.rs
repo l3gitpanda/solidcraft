@@ -267,9 +267,56 @@ pub enum Incoming {
         number: u64,
         error: Option<String>,
     },
+    /// The server's own session had the agents' design and changed it: open it here (its
+    /// `fallback`, docs/web-mcp.md "With no tab open").
+    Adopt {
+        id: u64,
+        adoption: Adoption,
+    },
     /// The server refused the hello's token.
     Refused,
     Other,
+}
+
+/// A design the server sends to be opened, as its `{"adopt"}` message says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Adoption {
+    /// The design file's text.
+    pub text: String,
+    /// Where it is kept, if anywhere (`/data/…` on the server, `/opfs/…` in this browser).
+    pub path: Option<String>,
+    /// Whether it has changes its file does not.
+    pub dirty: bool,
+    /// This tab's own copy, as the server last had it (its session and revision): closed once
+    /// the new one is open, if it is still the design shown and unchanged since.
+    pub replace: Option<(u64, u64)>,
+}
+
+impl Adoption {
+    fn from_message(adopt: &Value) -> Option<Adoption> {
+        let replace = adopt.get("replace").and_then(|r| Some((r.get("uid")?.as_u64()?, r.get("revision")?.as_u64()?)));
+        Some(Adoption {
+            text: adopt.get("text")?.as_str()?.to_string(),
+            path: adopt.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string),
+            dirty: adopt.get("dirty").and_then(Value::as_bool).unwrap_or(false),
+            replace,
+        })
+    }
+
+    /// Whether the design shown now, session `uid` at `revision`, is the copy this replaces.
+    pub fn replaces(&self, uid: u64, revision: u64) -> bool {
+        self.replace == Some((uid, revision))
+    }
+}
+
+/// The largest design text sent to the server whole; a larger one is announced without it (the
+/// server's link takes messages up to 64 MiB).
+pub const MAX_SNAPSHOT: usize = 48 << 20;
+
+/// The message that gives the server this tab's active design (session `uid` at `revision`).
+pub fn snapshot_message(uid: u64, revision: u64, dirty: bool, path: Option<&str>, text: Option<&str>) -> String {
+    let text = text.filter(|t| t.len() <= MAX_SNAPSHOT);
+    json!({"snapshot": {"uid": uid, "revision": revision, "dirty": dirty, "path": path, "text": text}}).to_string()
 }
 
 pub fn incoming(text: &str) -> Incoming {
@@ -280,6 +327,10 @@ pub fn incoming(text: &str) -> Incoming {
             Incoming::Control { id, method: method.to_string(), params: message.get("params").cloned().unwrap_or_else(|| json!({})) }
         }
         (Some(id), None) if message.get("fs").is_some() => Incoming::File { id, message },
+        (Some(id), None) if message.get("adopt").is_some() => match message.get("adopt").and_then(Adoption::from_message) {
+            Some(adoption) => Incoming::Adopt { id, adoption },
+            None => Incoming::Other,
+        },
         (None, None) if message.get("welcome").is_some_and(Value::is_object) => Incoming::Welcome(message["welcome"].clone()),
         (None, None) if message.get("file").is_some_and(Value::is_object) => Incoming::Piece(message["file"].clone()),
         (None, None) if message.get("fetched").is_some() => {
@@ -325,8 +376,8 @@ mod web {
     use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 
     use super::{
-        FOLDERS_KEY, Incoming, Library, Store, TOKEN_KEY, UPLOAD_CHUNK, encode, file_reply, incoming, link_url, merge, take_piece, token_in_fragment,
-        under, with_id,
+        Adoption, FOLDERS_KEY, Incoming, Library, Store, TOKEN_KEY, UPLOAD_CHUNK, encode, file_reply, incoming, link_url, merge, snapshot_message,
+        take_piece, token_in_fragment, under, with_id,
     };
 
     /// The engine's in-memory files.
@@ -385,6 +436,13 @@ mod web {
         /// Designs on their way from the server, by path: kept out of the engine's files until
         /// whole ([`take_piece`]).
         arriving: RefCell<std::collections::HashMap<String, Vec<u8>>>,
+        /// Whether the server runs calls itself while no tab is visible: then it is sent this
+        /// tab's design as it changes, and may send one back to open.
+        carry: Cell<bool>,
+        /// The design last sent to the server: its session, revision and whether it was dirty.
+        sent: Cell<Option<(u64, u64, bool)>>,
+        /// Designs from the server to open ([`tend`]), with the id to answer.
+        adopting: RefCell<Vec<(u64, Adoption)>>,
     }
 
     /// How long a save waits for the server to say it wrote the design.
@@ -471,6 +529,39 @@ mod web {
             let home = &mut app.home;
             merge(&mut home.recent, &mut home.forgotten, &mut home.opened_at, &library, solidcraft_ui_egui::home::MAX_RECENT);
         }
+        let adopting: Vec<(u64, Adoption)> = link.adopting.borrow_mut().drain(..).collect();
+        for (id, adoption) in adopting {
+            let reply = match adopt(app, &adoption) {
+                Ok(result) => json!({"ok": true, "result": result}),
+                Err(error) => json!({"ok": false, "error": error}),
+            };
+            link.send(&with_id(reply, id));
+        }
+        if link.linked.get() && link.carry.get() {
+            let session = &mut app.session;
+            let now = (session.uid, session.design_revision(), session.is_dirty());
+            if link.sent.get() != Some(now) {
+                link.sent.set(Some(now));
+                let text = solidcraft_engine::io::write_design(&session.design()).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+                link.send(&snapshot_message(now.0, now.1, now.2, session.path.as_deref(), text.as_deref()));
+            }
+        }
+    }
+
+    /// Open a design the server sends, in a tab of its own; the copy of it shown here, unchanged
+    /// since the server took it, gives way to it. Anything else open stays open.
+    fn adopt(app: &mut solidcraft_ui_egui::SolveApp, adoption: &Adoption) -> Result<Value, String> {
+        let doc = solidcraft_engine::io::read_design(adoption.text.as_bytes()).map_err(|e| e.to_string())?;
+        let replaced = adoption.replaces(app.session.uid, app.session.design_revision()).then_some(app.docs.active);
+        let mut session = solidcraft_engine::Session::opened_at(doc, None, adoption.path.as_deref());
+        if adoption.dirty {
+            session.mark_unsaved();
+        }
+        solidcraft_ui_egui::documents::open_tab(app, session)?;
+        if let Some(replaced) = replaced {
+            solidcraft_ui_egui::documents::close(app, replaced, true);
+        }
+        Ok(json!({"name": app.session.doc.name, "replaced": replaced.is_some()}))
     }
 
     fn hidden() -> bool {
@@ -529,13 +620,15 @@ mod web {
         }
 
         fn opened(&self) {
-            self.send(&json!({"hello": {"token": self.token, "version": env!("CARGO_PKG_VERSION"), "hidden": hidden()}}).to_string());
+            self.send(&json!({"hello": {"token": self.token, "version": env!("CARGO_PKG_VERSION"), "hidden": hidden(), "carry": true}}).to_string());
         }
 
         fn closed(&self) {
             *self.socket.borrow_mut() = None;
             self.linked.set(false);
             self.arriving.borrow_mut().clear();
+            // Answers to a link that is gone go nowhere: what was not opened yet is not.
+            self.adopting.borrow_mut().clear();
             // Saves the server had not answered may not have reached its disk.
             let unanswered: Vec<u64> = self.saves.borrow().keys().copied().collect();
             for number in unanswered {
@@ -576,6 +669,9 @@ mod web {
                     }
                     *self.folders.borrow_mut() = library.folders.clone();
                     *self.library.borrow_mut() = Some(library);
+                    // A server that may run calls itself is sent the design afresh ([`tend`]).
+                    self.carry.set(welcome.get("carry").and_then(Value::as_bool).unwrap_or(false));
+                    self.sent.set(None);
                     self.ctx.request_repaint();
                 }
                 Incoming::Piece(piece) => {
@@ -599,6 +695,10 @@ mod web {
                     }
                 }
                 Incoming::Saved { number, error } => self.answer_save(number, error),
+                Incoming::Adopt { id, adoption } => {
+                    self.adopting.borrow_mut().push((id, adoption));
+                    self.ctx.request_repaint();
+                }
                 Incoming::Refused => {
                     self.refused.set(true);
                     log::warn!(
@@ -629,6 +729,9 @@ mod web {
             }
             if self.pending.borrow().is_empty() {
                 self.polling.set(false);
+                // One more frame, in which [`tend`] sends the server the design as the requests
+                // left it.
+                self.ctx.request_repaint();
             } else {
                 self.ctx.request_repaint();
                 later(&self.on_poll, 8);
@@ -686,6 +789,9 @@ mod web {
             saves: RefCell::default(),
             last_save: Cell::new(0),
             arriving: RefCell::default(),
+            carry: Cell::new(false),
+            sent: Cell::new(None),
+            adopting: RefCell::default(),
         });
         LINK.with(|l| *l.borrow_mut() = Some(link.clone()));
         // The handlers keep the link for the life of the page.
@@ -797,6 +903,14 @@ mod tests {
         assert_eq!(incoming(r#"{"saved":{"ref":2}}"#), Incoming::Saved { number: 2, error: None });
         assert_eq!(incoming(r#"{"saved":{"ref":3,"error":"full"}}"#), Incoming::Saved { number: 3, error: Some("full".into()) });
         assert_eq!(incoming(r#"{"refused":"token"}"#), Incoming::Refused);
+        assert_eq!(
+            incoming(r#"{"id":6,"adopt":{"text":"{}","path":"/data/a.sc","dirty":true,"replace":{"uid":4,"revision":9}}}"#),
+            Incoming::Adopt { id: 6, adoption: Adoption { text: "{}".into(), path: Some("/data/a.sc".into()), dirty: true, replace: Some((4, 9)) } }
+        );
+        assert_eq!(
+            incoming(r#"{"id":7,"adopt":{"text":"{}","path":null,"replace":null}}"#),
+            Incoming::Adopt { id: 7, adoption: Adoption { text: "{}".into(), path: None, dirty: false, replace: None } }
+        );
         for other in [
             "",
             "not json",
@@ -807,10 +921,27 @@ mod tests {
             r#"{"welcome":true}"#,
             r#"{"fetched":{}}"#,
             r#"{"saved":{"ref":"x"}}"#,
+            r#"{"id":8,"adopt":{}}"#,
+            r#"{"adopt":{"text":"{}"}}"#,
         ] {
             assert_eq!(incoming(other), Incoming::Other, "{other}");
         }
         assert_eq!(with_id(json!({"ok": true, "result": 1}), 9), r#"{"id":9,"ok":true,"result":1}"#);
+    }
+
+    #[test]
+    fn the_design_goes_to_the_server_whole_or_announced_and_comes_back_in_place_of_its_copy() {
+        let sent: Value = serde_json::from_str(&snapshot_message(3, 12, true, Some("/opfs/a.sc"), Some("{\"features\":[]}"))).unwrap();
+        assert_eq!(sent, json!({"snapshot": {"uid": 3, "revision": 12, "dirty": true, "path": "/opfs/a.sc", "text": "{\"features\":[]}"}}));
+        // Too large for the server's link: it hears of the change, without the design.
+        let large = "x".repeat(MAX_SNAPSHOT + 1);
+        let sent: Value = serde_json::from_str(&snapshot_message(3, 13, false, None, Some(&large))).unwrap();
+        assert_eq!(sent, json!({"snapshot": {"uid": 3, "revision": 13, "dirty": false, "path": null, "text": null}}));
+        let adoption = Adoption { text: String::new(), path: None, dirty: false, replace: Some((3, 12)) };
+        assert!(adoption.replaces(3, 12));
+        assert!(!adoption.replaces(3, 13), "a copy changed since is the person's, and stays");
+        assert!(!adoption.replaces(4, 12), "another design stays");
+        assert!(!Adoption { replace: None, ..adoption }.replaces(3, 12));
     }
 
     #[test]

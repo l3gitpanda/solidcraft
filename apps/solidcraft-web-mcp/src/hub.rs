@@ -30,6 +30,9 @@ struct Tab {
     since: Instant,
     /// Whether a request has been sent on to it yet.
     driven: bool,
+    /// Whether it sends its design as it changes and opens one it is sent (`fallback`): an
+    /// older build of the app does neither.
+    carries: bool,
 }
 
 /// A request sent to a tab and not yet collected by its caller.
@@ -124,11 +127,11 @@ impl Hub {
     }
 
     /// A tab linked: it is the one driven from now on.
-    pub fn attach(&self, writer: Writer, version: String, hidden: bool) -> u64 {
+    pub fn attach(&self, writer: Writer, version: String, hidden: bool, carries: bool) -> u64 {
         let mut state = self.state();
         state.last_tab += 1;
         let id = state.last_tab;
-        state.tabs.push(Tab { id, writer, hidden, version, since: Instant::now(), driven: false });
+        state.tabs.push(Tab { id, writer, hidden, version, since: Instant::now(), driven: false, carries });
         self.moved.notify_all();
         id
     }
@@ -173,6 +176,16 @@ impl Hub {
     /// Whether the driven tab's page is hidden.
     pub fn active_hidden(&self) -> bool {
         self.state().active().is_some_and(|t| t.hidden)
+    }
+
+    /// The linked tabs' ids.
+    pub fn linked(&self) -> Vec<u64> {
+        self.state().tabs.iter().map(|t| t.id).collect()
+    }
+
+    /// Whether tab `tab` can be sent a design to open (`fallback`).
+    pub fn carries(&self, tab: u64) -> bool {
+        self.state().tabs.iter().any(|t| t.id == tab && t.carries)
     }
 
     /// Whether tab `tab`'s page is hidden (a tab that is gone is not).
