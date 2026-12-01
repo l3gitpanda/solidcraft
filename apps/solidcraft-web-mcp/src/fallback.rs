@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 use solidcraft_control::client::outcome;
 use solidcraft_engine::Session;
@@ -47,9 +48,32 @@ pub struct Snapshot {
     pub dirty: bool,
     /// Where the tab keeps it (`/data/…` on the server, `/opfs/…` in the browser), if anywhere.
     pub path: Option<String>,
-    /// The design file's text; `None` when it was too large to send.
-    pub text: Option<String>,
+    /// The design file: its JSON, or a design container when it holds binary data (images,
+    /// plugin files) JSON cannot carry. `None` when it was too large to send.
+    pub bytes: Option<Vec<u8>>,
     at: Instant,
+}
+
+/// The design a message carries: its JSON as `text`, or a design container in base64 as `data`.
+fn design_bytes(message: &Value) -> Option<Vec<u8>> {
+    match (message.get("text").and_then(Value::as_str), message.get("data").and_then(Value::as_str)) {
+        (Some(text), _) => Some(text.as_bytes().to_vec()),
+        (None, Some(data)) => base64::engine::general_purpose::STANDARD.decode(data).ok(),
+        (None, None) => None,
+    }
+}
+
+/// The design file of `doc`: JSON where it can be, else a design container (binary data).
+fn design_file(doc: &solidcraft_engine::doc::Document) -> Result<Vec<u8>, String> {
+    solidcraft_engine::io::write_design(doc).or_else(|_| solidcraft_engine::io::write_design_container(doc)).map_err(|e| e.to_string())
+}
+
+/// The fields that carry design file `bytes` in a message: `text` for JSON, `data` for a container.
+fn carry_fields(bytes: &[u8]) -> Value {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !solidcraft_engine::io::is_design_container(bytes) => json!({"text": text}),
+        _ => json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}),
+    }
 }
 
 impl Snapshot {
@@ -62,7 +86,7 @@ impl Snapshot {
             revision,
             dirty: message.get("dirty").and_then(Value::as_bool).unwrap_or(false),
             path: message.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string),
-            text: message.get("text").and_then(Value::as_str).map(str::to_string),
+            bytes: design_bytes(message),
             at: Instant::now(),
         })
     }
@@ -139,21 +163,21 @@ impl Fallback {
     fn here<'a>(&self, kept: &'a mut Kept) -> Result<&'a mut Headless, String> {
         let from = match kept.owner {
             Owner::Tab(tab) => Some(tab),
-            Owner::Nobody => None,
+            // No call has run yet: the design is the one the driven tab shows, if it sent it.
+            Owner::Nobody => self.hub.active(),
             Owner::Server { .. } => return Ok(kept.headless.get_or_insert_with(Headless::default)),
         };
         let snapshot = from.and_then(|tab| self.snapshot(tab));
         let headless = kept.headless.get_or_insert_with(Headless::default);
         let (left, origin) = match (from, snapshot) {
             (Some(tab), Some(snapshot)) => {
-                let Some(text) = &snapshot.text else {
+                let Some(bytes) = &snapshot.bytes else {
                     return Err(format!(
                         "the design in the browser tab is too large to carry to the server's own session, and no browser tab is visible: \
                          bring that tab to the front (tab {tab})"
                     ));
                 };
-                let doc = solidcraft_engine::io::read_design(text.as_bytes())
-                    .map_err(|e| format!("the browser tab's design could not be read here: {e}"))?;
+                let doc = solidcraft_engine::io::read_design(bytes).map_err(|e| format!("the browser tab's design could not be read here: {e}"))?;
                 let path = snapshot.path.as_deref().filter(|p| self.on_this_disk(p));
                 let mut session = Session::opened_at(doc, None, path);
                 session.param_check = headless.session.param_check;
@@ -179,7 +203,7 @@ impl Fallback {
             Owner::Tab(t) if *t == tab => return Ok(()),
             Owner::Nobody => None,
             // Another tab had it (a second window, or this one is a reload): its latest copy.
-            Owner::Tab(other) => self.snapshot(*other).and_then(|s| Some(Carried { text: s.text?, path: s.path, dirty: s.dirty, replace: None })),
+            Owner::Tab(other) => self.snapshot(*other).and_then(|s| Some(Carried { bytes: s.bytes?, path: s.path, dirty: s.dirty, replace: None })),
             Owner::Server { revision, from, left, origin } => {
                 let (revision, from, left, origin) = (*revision, *from, *left, origin.clone());
                 let headless = kept.headless.as_mut().ok_or("the server's session is gone")?;
@@ -188,12 +212,11 @@ impl Fallback {
                     None
                 } else {
                     let design = headless.session.design();
-                    let text =
-                        String::from_utf8(solidcraft_engine::io::write_design(&design).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    let bytes = design_file(&design)?;
                     let path = headless.session.path.clone().or(origin);
                     // The tab's own copy, unchanged since it came here, gives way to this one.
                     let replace = if from == Some(tab) { left } else { None };
-                    Some(Carried { text, path, dirty: headless.session.is_dirty(), replace })
+                    Some(Carried { bytes, path, dirty: headless.session.is_dirty(), replace })
                 }
             }
         };
@@ -208,12 +231,11 @@ impl Fallback {
 
     /// Send tab `tab` a design to open, and wait until it has.
     fn adopt(&self, tab: u64, carried: Carried) -> Result<(), String> {
-        let message = json!({"adopt": {
-            "text": carried.text,
-            "path": carried.path,
-            "dirty": carried.dirty,
-            "replace": carried.replace.map(|(uid, revision)| json!({"uid": uid, "revision": revision})),
-        }});
+        let mut adopt = carry_fields(&carried.bytes);
+        adopt["path"] = json!(carried.path);
+        adopt["dirty"] = json!(carried.dirty);
+        adopt["replace"] = json!(carried.replace.map(|(uid, revision)| json!({"uid": uid, "revision": revision})));
+        let message = json!({"adopt": adopt});
         let what = "opening the agents' design";
         let failed = |why: String| format!("the agents' design could not be moved into the browser tab: {why}");
         let ticket = self.hub.send(tab, message, what).map_err(|e| match e {
@@ -263,7 +285,7 @@ impl Fallback {
 
 /// A design on its way to a tab.
 struct Carried {
-    text: String,
+    bytes: Vec<u8>,
     path: Option<String>,
     dirty: bool,
     /// The tab's own copy to close once this one is open: its session and revision.

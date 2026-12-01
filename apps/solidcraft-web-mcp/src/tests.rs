@@ -1107,3 +1107,32 @@ fn a_tab_of_an_older_app_is_driven_as_before_and_never_sent_a_design() {
     assert_eq!(tab.commands(), ["solid.box"]);
     assert!(tab.adopted.lock().unwrap().is_empty());
 }
+
+#[test]
+fn the_first_call_with_the_tab_hidden_starts_from_the_design_it_shows() {
+    let fixture = relay();
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    // A person opens a design and hides the tab before any agent has called.
+    tab.tell(json!({"snapshot": {"uid": 2, "revision": 5, "dirty": false, "path": null, "text": box_design()}}));
+    tab.tell(json!({"hidden": true}));
+    until("the tab to be hidden", || status(fixture.addr)["active"]["hidden"] == true);
+    let mut client = Client::open(fixture.addr);
+    let measured = client.call("measure", json!({}));
+    assert!(text(&measured).contains("6000"), "{measured}");
+}
+
+#[test]
+fn a_design_sent_as_a_container_is_read_and_one_holding_binary_data_goes_back_as_one() {
+    let fixture = relay();
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    let mut client = Client::open(fixture.addr);
+    assert!(!failed(&client.call("execute", json!({"command": "solid.box"}))));
+    let doc = solidcraft_engine::io::read_design(box_design().as_bytes()).unwrap();
+    let container = solidcraft_engine::io::write_design_container(&doc).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(&container);
+    tab.tell(json!({"snapshot": {"uid": 4, "revision": 9, "dirty": false, "path": null, "data": data}}));
+    tab.tell(json!({"hidden": true}));
+    until("the tab to be hidden", || status(fixture.addr)["active"]["hidden"] == true);
+    let measured = client.call("measure", json!({}));
+    assert!(text(&measured).contains("6000"), "{measured}");
+}
