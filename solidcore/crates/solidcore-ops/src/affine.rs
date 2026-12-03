@@ -259,6 +259,11 @@ pub fn inverse(matrix: &Matrix) -> Result<Matrix> {
     taken(map.inverse())
 }
 
+/// The kernel's inverse of `matrix`, without [`inverse`]'s check that the map is regular first.
+pub fn inverse_unchecked(matrix: &Matrix) -> Result<Matrix> {
+    taken(Transform { m: *matrix }.inverse())
+}
+
 /// The rigid or affine map that takes every source point to its supplied target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fit {
@@ -452,6 +457,44 @@ pub fn rect_of_aspect(
         aspect,
     )?;
     Some(corners.map(|p| [p.x, p.y]))
+}
+
+/// An axis-aligned rectangle corner from the kernel's [`solidcore::math::rectangle_corner`].
+/// Sizes are full side lengths; a single size defines a square, and two sizes override it.
+/// Normal rectangles may have a collapsed extent during placement. Returns `None` for invalid
+/// sizes, non-finite or overflowing numbers, or a collapsed square.
+pub fn rectangle_corner(
+    a: [f64; 2],
+    h: [f64; 2],
+    centered: bool,
+    square: bool,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Option<[f64; 2]> {
+    solidcore::math::rectangle_corner(a, h, centered, square, width, height)
+}
+
+/// A rectangle's base length and signed perpendicular cursor height, through
+/// [`solidcore::math::rectangle_three_point_dimensions`]. A zero height is valid; a zero base,
+/// non-finite input or overflowing arithmetic returns `None`.
+pub fn rectangle_three_point_dimensions(
+    a: [f64; 2],
+    b: [f64; 2],
+    h: [f64; 2],
+) -> Option<(f64, f64)> {
+    solidcore::math::rectangle_three_point_dimensions(a, b, h)
+}
+
+/// The four corners on an edge and the cursor's side, through
+/// [`solidcore::math::rectangle_three_point`]. A square keeps the first edge's length;
+/// otherwise the cursor sets the perpendicular height. `None` for collapsed or bad geometry.
+pub fn rectangle_three_point(
+    a: [f64; 2],
+    b: [f64; 2],
+    h: [f64; 2],
+    square: bool,
+) -> Option<[[f64; 2]; 4]> {
+    solidcore::math::rectangle_three_point(a, b, h, square)
 }
 
 /// How a rectangle `aspect` (height over width) times as high as wide fits a frame pinned at `bl`,

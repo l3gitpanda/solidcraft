@@ -637,7 +637,7 @@ Quit Claude Desktop completely (from the notification area) and start it again t
 
 They cover the workflow, the command shapes, how to verify with `measure`, and the known traps. With them an agent builds a part in a few `batch` calls and reads far less output. To install them for Claude Code, copy the folders into `~/.claude/skills/`; [skills/README.md](https://github.com/bherbruck/solidcraft/blob/main/skills/README.md) has the details.
 
-The `skill_reference` tool returns all six skills from the copies built into SolidCraft, so an agent without file access can follow them: `{"skill": "solidcraft-modeling"}` returns its `reference.md` (or `SKILL.md` for skills without `reference.md`). `solidcraft-modeling`, `solidcraft-mechanisms`, and `solidcraft-sheetmetal` include `reference.md`, `solidcraft-checking` includes `reference/porting.md`, `solidcraft-reporting` includes `reference/report-template.md`, and every skill includes `SKILL.md` (editing uses modeling's reference). It never reads a path from disk, and an unknown skill or file is refused with the available choices. SolidCraft's own chat turns the agent's file tools off, so this is how its agent reads the skills there. The instructions the server sends at `initialize` point agents at `skill_reference` first, then say how to plan the numbers, build in a few `batch` calls and verify each stage with `measure`; the same pointer is in the system note SolidCraft's own chat gives its agent.
+The `skill_reference` tool returns all six skills from the copies built into SolidCraft, so an agent without file access can follow them: `{"skill": "solidcraft-modeling"}` returns its `reference.md` (or `SKILL.md` for skills without `reference.md`). `solidcraft-modeling`, `solidcraft-mechanisms`, and `solidcraft-sheetmetal` include `reference.md`, `solidcraft-checking` includes `reference/porting.md`, `solidcraft-reporting` includes `reference/report-template.md`, and every skill includes `SKILL.md` (editing uses modeling's reference). It never reads a path from disk, and an unknown skill or file is refused with the available choices. An agent that drives `solidcraft-cli` from a shell, with no MCP session, reads the same copies with `solidcraft-cli skill`: alone it lists the skills, and `solidcraft-cli skill solidcraft-modeling reference.md` prints one file. SolidCraft's own chat turns the agent's file tools off, so this is how its agent reads the skills there. The instructions the server sends at `initialize` point agents at `skill_reference` first, then say how to plan the numbers, build in a few `batch` calls and verify each stage with `measure`; the same pointer is in the system note SolidCraft's own chat gives its agent.
 
 ## Tools
 
@@ -1132,6 +1132,28 @@ and the camera follows. The parameters, the sketch dimensions bound to them and 
 over MCP. With `--story v3` (the default) one standoff is patterned 2 × 2 in the Rectangular
 Pattern dialog with spacings from the parameters, and width and wall are then changed in the
 Parameters dialog. `record_ui.sh` records it and draws the pointer and the captions.
+
+## Equal-sided rectangles
+
+The `execute` and `batch` tools accept `equal: true` on `sketch.rectangle.two_point`,
+`sketch.rectangle.center`, `sketch.rectangle.three_point` and `sketch.rectangle.rounded`.
+The option defaults to false. The command creates a square and keeps adjacent straight sides equal,
+so one side dimension can size the square later.
+
+For example, `sketch.rectangle.two_point` with
+`{"p0":[0,0],"p1":[20,10],"equal":true}` creates a 20 × 20 square.
+Two-point and rounded rectangles use the larger extent from the first point.
+Center rectangles use twice the larger center-to-corner offset for their side length.
+Three-point rectangles keep the first edge and use the third point to choose the side.
+Rounded rectangles square the outline before checking the radius. Referenced points and
+expression coordinates retain their constraints; incompatible constraints fail atomically.
+Two-point and center rectangles also accept `rotatable: true`, which keeps only the bottom side
+horizontal instead of locking all four sides to the axes. Combine this with `equal: true` to
+keep the sides equal; delete that single Horizontal constraint to let the square turn.
+
+The interactive tools use the existing Shift action when `sketch_square_rectangles` is enabled.
+For Two-Point, Center and Rounded Rectangles, typing one width or height while holding Shift
+keeps the square after release. Typing both sizes overrides the square action.
 
 ## A typical session
 
