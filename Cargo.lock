@@ -7385,6 +7385,7 @@ dependencies = [
  "sha1 0.10.7",
  "solidcraft-control",
  "solidcraft-engine",
+ "solidcraft-engine-app",
  "solidcraft-mcp",
  "solidcraft-mcp-server",
  "tempfile",
