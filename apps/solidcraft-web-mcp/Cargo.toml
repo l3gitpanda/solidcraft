@@ -9,6 +9,15 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# The server's own headless session (src/fallback.rs) models with the kernel the apps ship, as
+# solidcraft-cli does: the workspace takes the engine and MCP crates without it, so this root
+# turns it on (and the same import and Convert Mesh support as solidcraft-cli's defaults).
+default = ["solidcore", "mesh-convert", "cadir"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-mcp/solidcore"]
+mesh-convert = ["solidcraft-engine/mesh-convert"]
+cadir = ["solidcraft-engine/cadir"]
+
 [dependencies]
 solidcraft-mcp = { workspace = true }
 solidcraft-mcp-server = { workspace = true }

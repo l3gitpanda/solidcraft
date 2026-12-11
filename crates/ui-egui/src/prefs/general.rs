@@ -3,6 +3,9 @@ use super::*;
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_page(ui, |ui| {
+        // A long label takes the lines it needs, as on the Navigation, Pen & Touch, Sketch and
+        // 3D mouse pages: it used to end in "…" at the page's edge (#29066).
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let t = Tokens::get();
         let labels = t.space_24 * 6.0 + t.space_6;
         ui_kit::settings_heading_with_tag(ui, tr!(app, "prefs.general"), tr!(app, "prefs.general_note"), Some(crate::settings_profiles::tag));
@@ -221,9 +224,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .backing_on_hover_text(tr!(app, "prefs.show_discord_button_help"));
             crate::scenario::publish_target("prefs:show_discord_button", discord.rect);
         });
-        ui_kit::settings_section(ui, "updates", tr!(app, "prefs.updates"), |ui| {
-            crate::update::prefs_rows(app, ui);
-        });
+        // The Mac App Store updates the store build itself: no Updates section there.
+        if !crate::update::STORE_BUILD {
+            ui_kit::settings_section(ui, "updates", tr!(app, "prefs.updates"), |ui| {
+                crate::update::prefs_rows(app, ui);
+            });
+        }
         ui_kit::settings_section(ui, "crash_reports", tr!(app, "prefs.general.crash_reports"), |ui| {
             ui.horizontal(|ui| {
                 let count = app.crashes.saved_count();

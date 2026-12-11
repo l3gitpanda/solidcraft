@@ -87,9 +87,25 @@ impl Protocol for SolidCraft {
         method == "control.joint_drive" || method == "assistant.wait"
     }
 
-    /// A plugin package job holds `plugin.install` and `plugin.remove` for every connection.
+    fn is_read_only(&self, method: &str, params: &Value) -> bool {
+        match method {
+            "document.revision" | "document.selection" | "mcp.options" => true,
+            "engine.execute" | "command" => {
+                params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).is_some_and(|c| {
+                    matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")
+                })
+            }
+            "ui.documents" => params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+            _ => false,
+        }
+    }
+
+    /// Plugin package jobs and active/waiting/queued file-load operations (`file_load`) that may
+    /// affect callers waiting on the desktop app.
     fn background(&self) -> Vec<Value> {
-        solidcraft_ui_egui::plugin_install::running_jobs()
+        let mut jobs = solidcraft_ui_egui::plugin_install::running_jobs();
+        jobs.extend(solidcraft_ui_egui::file_load_running_summary());
+        jobs
     }
 
     /// Advertise the app's version, parameter checks, installed plugin tools and interactive
@@ -285,6 +301,7 @@ mod tests {
     /// listed until the app answers it, and an idle app lists nothing.
     #[test]
     fn every_connection_sees_what_the_app_is_running() {
+        solidcraft_engine_app::install();
         let token = "0123456789abcdef0123456789abcdef";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -390,6 +407,7 @@ mod tests {
     /// writes a file (an export, #1989); a change is, by name.
     #[test]
     fn timeout_text_tells_reads_from_changes() {
+        solidcraft_engine_app::install();
         let says =
             |method: &str, p: Value| server::timeout_message(&control_pending::describe(method, &p), control_pending::effect(method, &p), "design");
         let read = says("ui.inspect", json!({}));
@@ -404,5 +422,16 @@ mod tests {
         assert!(save.contains("will still write the file") && !save.contains("apply"), "{save}");
         let render = says("ui.render", json!({"path": "/tmp/a.png"}));
         assert!(render.contains("will still write the file"), "{render}");
+    }
+
+    #[test]
+    fn solidcraft_protocol_marks_read_only_inspection_queries() {
+        assert!(SolidCraft.is_read_only("engine.execute", &json!({"command": "document.list"})));
+        assert!(SolidCraft.is_read_only("engine.execute", &json!({"command": "document.revision"})));
+        assert!(SolidCraft.is_read_only("document.selection", &json!({})));
+        assert!(!SolidCraft.is_read_only("document.inspect", &json!({})));
+        assert!(SolidCraft.is_read_only("ui.documents", &json!({})));
+        assert!(!SolidCraft.is_read_only("ui.documents", &json!({"action": "close"})));
+        assert!(!SolidCraft.is_read_only("engine.execute", &json!({"command": "doc.open"})));
     }
 }
