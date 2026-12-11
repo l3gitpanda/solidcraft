@@ -37,9 +37,20 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: applica
 [ "$code" = 401 ] || fail "MCP without the token answers $code, not 401"
 
 hello='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke-test","version":"0"}}}'
-reply="$(curl -fs -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+reply="$(curl -fs -D "$NAME.head" -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' -d "$hello" "$BASE/mcp")" || fail "MCP with the token refused initialize"
 echo "$reply" | grep -q '"serverInfo"' || fail "MCP's initialize reply has no serverInfo: $reply"
+session="$(tr -d '\r' <"$NAME.head" | sed -n 's/^[Mm]cp-[Ss]ession-[Ii]d: *//p' | head -n 1)"
+rm -f "$NAME.head"
+[ -n "$session" ] || fail "MCP's initialize reply has no Mcp-Session-Id"
+
+# Listing the tools looks every command up, which needs every command family installed: a build
+# that skips that answers initialize but fails here.
+list='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+reply="$(curl -fs -X POST -H "Authorization: Bearer $TOKEN" -H "Mcp-Session-Id: $session" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$list" "$BASE/mcp")" \
+  || fail "MCP refused tools/list"
+echo "$reply" | grep -q '"name":"call_command"' || fail "MCP's tools/list has no call_command tool: $(echo "$reply" | head -c 400)"
 
 status="$(curl -fs "$BASE/mcp-link/status")" || fail "/mcp-link/status does not answer"
-echo "smoke test passed: $IMAGE serves $WASM with mcp-link; MCP answers initialize; link status $status"
+echo "smoke test passed: $IMAGE serves $WASM with mcp-link; MCP answers initialize and lists its tools; link status $status"

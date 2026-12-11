@@ -14,7 +14,7 @@ workspace = true
 # solidcraft-cli does: the workspace takes the engine and MCP crates without it, so this root
 # turns it on (and the same import and Convert Mesh support as solidcraft-cli's defaults).
 default = ["solidcore", "mesh-convert", "cadir"]
-solidcore = ["solidcraft-engine/solidcore", "solidcraft-mcp/solidcore"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore", "solidcraft-mcp/solidcore"]
 mesh-convert = ["solidcraft-engine/mesh-convert"]
 cadir = ["solidcraft-engine/cadir"]
 
@@ -22,6 +22,8 @@ cadir = ["solidcraft-engine/cadir"]
 solidcraft-mcp = { workspace = true }
 solidcraft-mcp-server = { workspace = true }
 solidcraft-engine = { workspace = true }
+# The command families in crates of their own (CAM), installed before the first command lookup.
+solidcraft-engine-app = { workspace = true }
 solidcraft-control = { workspace = true }
 serde_json = { workspace = true }
 # HTTP request heads (MIT OR Apache-2.0); already in the lockfile through ureq.

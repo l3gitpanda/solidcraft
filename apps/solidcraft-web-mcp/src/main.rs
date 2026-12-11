@@ -69,6 +69,9 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // The command families that live in crates of their own, before the first command lookup
+    // (listing the tools looks every command up).
+    solidcraft_engine_app::install();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

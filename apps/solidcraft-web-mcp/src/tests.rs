@@ -29,6 +29,8 @@ struct Fixture {
 }
 
 fn relay_with(change: impl FnOnce(&mut Config)) -> Fixture {
+    // As main does: every command family before the first lookup (the same call again is a no-op).
+    solidcraft_engine_app::install();
     let site = tempfile::tempdir().unwrap();
     std::fs::write(site.path().join("index.html"), "<html>app").unwrap();
     let data_dir = tempfile::tempdir().unwrap();
