@@ -16,8 +16,9 @@ ARG TRUNK_VERSION=0.21.14
 FROM rust:${RUST_VERSION}-slim-bookworm AS build
 ARG TRUNK_VERSION
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# clang and llvm (for llvm-ar): the web build compiles QuickJS's C for wasm (rquickjs, crates/script).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang llvm \
  && rm -rf /var/lib/apt/lists/*
 RUN rustup target add wasm32-unknown-unknown \
  && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-$(uname -m)-unknown-linux-gnu.tar.gz" \
