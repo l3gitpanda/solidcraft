@@ -17,9 +17,18 @@
 //!
 //! Undo history stays where it was made. A tab from an older build of the app sends no
 //! snapshots and cannot adopt: with one, the server's session starts from whatever it had.
+//!
+//! **Designs of their own** (`--session-designs`, docs/web-mcp.md "A design for each session"):
+//! the design above, the one the tab shows, is then driven by one MCP session at a time. The first
+//! session to make a call while a visible tab is linked and no other session drives it becomes
+//! its driver, until that session ends. Every other session works on a headless design of its
+//! own, made at its first call, which never moves to a tab. At most [`MAX_OWN_DESIGNS`] are kept;
+//! one is discarded when its session ends, or after the session has made no call for the time
+//! the server was given.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -37,6 +46,13 @@ use crate::hub::{Hub, SendError, Waited};
 /// The most tabs' snapshots kept. A tab that is gone keeps its snapshot until newer tabs push it
 /// out, since the design may have to be carried on from it.
 const MAX_SNAPSHOTS: usize = 16;
+
+/// With designs of their own: the most kept at once. A session that would make one more is
+/// refused until another ends or is idle long enough to have its design discarded.
+pub const MAX_OWN_DESIGNS: usize = 8;
+
+/// The most sessions remembered as having had their design discarded, to tell them once.
+const MAX_EXPIRED: usize = 64;
 
 /// A tab's active design, as it last sent it.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,8 +125,34 @@ struct Kept {
     owner: Owner,
 }
 
+/// A headless design of one session's own.
+struct OwnDesign {
+    headless: Arc<Mutex<Headless>>,
+    /// When the session last made a call.
+    used: Instant,
+}
+
+/// The designs of their own, when sessions have them.
+struct Own {
+    /// How long a session may make no call before its design is discarded.
+    idle: Duration,
+    designs: Mutex<HashMap<u64, OwnDesign>>,
+    /// Sessions whose design was discarded for idleness, not yet told.
+    expired: Mutex<HashSet<u64>>,
+    /// The session that drives the tab's design, if one does.
+    driver: Mutex<Option<u64>>,
+}
+
+/// Which design a session's call works on.
+enum Route {
+    /// The design the tab shows (every session's, unless sessions have their own).
+    Tab,
+    /// The session's own.
+    Own(Arc<Mutex<Headless>>),
+}
+
 /// The server's session and where the agents' design is: one for the whole server, shared by
-/// every MCP session as the tab is.
+/// every MCP session as the tab is, unless sessions have designs of their own.
 pub struct Fallback {
     hub: Arc<Hub>,
     /// The agent's folders as they were given: a design kept under one of them is on this disk.
@@ -122,6 +164,10 @@ pub struct Fallback {
     /// Apart from `kept`, which a long call here holds: a tab's link thread stores its
     /// snapshots without waiting for that call.
     snapshots: Mutex<HashMap<u64, Snapshot>>,
+    /// With designs of their own: those designs and the tab's driver.
+    own: Option<Own>,
+    /// The key the next session's backend is given.
+    next_key: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,7 +176,117 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Fallback {
     pub fn new(hub: Arc<Hub>, folders: Vec<PathBuf>, wait: Duration, step: Duration) -> Self {
-        Fallback { hub, folders, wait, step, kept: Mutex::new(Kept { headless: None, owner: Owner::Nobody }), snapshots: Mutex::new(HashMap::new()) }
+        Fallback {
+            hub,
+            folders,
+            wait,
+            step,
+            kept: Mutex::new(Kept { headless: None, owner: Owner::Nobody }),
+            snapshots: Mutex::new(HashMap::new()),
+            own: None,
+            next_key: AtomicU64::new(1),
+        }
+    }
+
+    /// Give each MCP session a design of its own, discarded after `idle` without a call.
+    pub fn with_session_designs(mut self, idle: Duration) -> Self {
+        self.own = Some(Own { idle, designs: Mutex::new(HashMap::new()), expired: Mutex::new(HashSet::new()), driver: Mutex::new(None) });
+        self
+    }
+
+    /// A key for a new session's backend.
+    fn new_key(&self) -> u64 {
+        self.next_key.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether a visible tab is linked.
+    fn tab_visible(&self) -> bool {
+        self.hub.active().is_some_and(|tab| !self.hub.hidden(tab))
+    }
+
+    /// Discard the designs of sessions idle too long, except one a call is using now.
+    fn discard_idle(own: &Own, designs: &mut HashMap<u64, OwnDesign>) {
+        let stale: Vec<u64> =
+            designs.iter().filter(|(_, d)| d.used.elapsed() >= own.idle && Arc::strong_count(&d.headless) == 1).map(|(key, _)| *key).collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut expired = lock(&own.expired);
+        for key in stale {
+            designs.remove(&key);
+            if expired.len() >= MAX_EXPIRED
+                && let Some(any) = expired.iter().next().copied()
+            {
+                expired.remove(&any);
+            }
+            expired.insert(key);
+        }
+    }
+
+    /// Which design session `key`'s call works on now, claiming the tab or making the session's
+    /// own design when it has none yet. `Err`: the call is refused, and why.
+    fn route(&self, key: u64) -> Result<Route, String> {
+        let Some(own) = &self.own else { return Ok(Route::Tab) };
+        let mut driver = lock(&own.driver);
+        if *driver == Some(key) {
+            return Ok(Route::Tab);
+        }
+        let mut designs = lock(&own.designs);
+        Self::discard_idle(own, &mut designs);
+        if let Some(design) = designs.get_mut(&key) {
+            design.used = Instant::now();
+            return Ok(Route::Own(design.headless.clone()));
+        }
+        if lock(&own.expired).remove(&key) {
+            return Err(format!(
+                "this session's design was discarded after {} min without a call, unsaved changes included; the next call starts a new, empty design",
+                own.idle.as_secs() / 60
+            ));
+        }
+        // A session with no design yet takes the tab when a person has one open and no other
+        // session drives it.
+        if driver.is_none() && self.tab_visible() {
+            *driver = Some(key);
+            return Ok(Route::Tab);
+        }
+        drop(driver);
+        if designs.len() >= MAX_OWN_DESIGNS {
+            return Err(format!(
+                "the server already holds {MAX_OWN_DESIGNS} designs, one for each of the other sessions: try again once one of them ends \
+                 or has made no call for {} min",
+                own.idle.as_secs() / 60
+            ));
+        }
+        let headless = Arc::new(Mutex::new(Headless::default()));
+        designs.insert(key, OwnDesign { headless: headless.clone(), used: Instant::now() });
+        Ok(Route::Own(headless))
+    }
+
+    /// Session `key`'s own design, without making one or claiming the tab: `Some` when its calls
+    /// run on a design of its own (holding it, if it has one yet).
+    fn peek_own(&self, key: u64) -> Option<Option<Arc<Mutex<Headless>>>> {
+        let own = self.own.as_ref()?;
+        let driver = *lock(&own.driver);
+        if driver == Some(key) {
+            return None;
+        }
+        let design = lock(&own.designs).get(&key).map(|d| d.headless.clone());
+        // With none yet, it would take the tab if one is free and visible.
+        if design.is_none() && driver.is_none() && self.tab_visible() {
+            return None;
+        }
+        Some(design)
+    }
+
+    /// Session `key` ended: its design, if one of its own, is discarded, and the tab is free.
+    fn end(&self, key: u64) {
+        let Some(own) = &self.own else { return };
+        lock(&own.designs).remove(&key);
+        lock(&own.expired).remove(&key);
+        let mut driver = lock(&own.driver);
+        if *driver == Some(key) {
+            *driver = None;
+        }
     }
 
     /// Tab `tab` sent its active design.
@@ -281,6 +437,15 @@ impl Fallback {
             Ok(Owner::Server { .. }) | Err(_) => json!("server"),
         }
     }
+
+    /// With designs of their own: how many sessions have one, and whether a session drives the
+    /// tab's, for `/mcp-link/status`.
+    pub fn own_status(&self) -> Option<Value> {
+        let own = self.own.as_ref()?;
+        let mut designs = lock(&own.designs);
+        Self::discard_idle(own, &mut designs);
+        Some(json!({"designs": designs.len(), "limit": MAX_OWN_DESIGNS, "tab_driven": lock(&own.driver).is_some()}))
+    }
 }
 
 /// A design on its way to a tab.
@@ -298,17 +463,27 @@ pub struct Switch {
     tab: TabBackend,
     fallback: Arc<Fallback>,
     url: String,
+    /// This session, to the fallback (its own design, and whether it drives the tab).
+    key: u64,
 }
 
 impl Switch {
     pub fn new(tab: TabBackend, fallback: Arc<Fallback>, url: impl Into<String>) -> Self {
-        Switch { tab, fallback, url: url.into() }
+        let key = fallback.new_key();
+        Switch { tab, fallback, url: url.into(), key }
     }
 
     /// Whether this session's next call runs in the server: no request of its own is still
-    /// running in a tab, and no visible tab is linked.
+    /// running in a tab, and no visible tab is linked (or the session works on a design of its
+    /// own).
     fn here(&self) -> bool {
-        !self.tab.waiting() && self.fallback.runs_here()
+        !self.tab.waiting() && (self.fallback.runs_here() || self.fallback.peek_own(self.key).is_some())
+    }
+}
+
+impl Drop for Switch {
+    fn drop(&mut self) {
+        self.fallback.end(self.key);
     }
 }
 
@@ -320,6 +495,9 @@ impl Backend for Switch {
         }
         if self.tab.waiting() {
             return self.tab.call(method, params);
+        }
+        if let Route::Own(headless) = self.fallback.route(self.key)? {
+            return lock(&headless).call(method, params);
         }
         let mut kept = lock(&self.fallback.kept);
         match self.fallback.hub.active().filter(|tab| !self.fallback.hub.hidden(*tab)) {
@@ -333,6 +511,9 @@ impl Backend for Switch {
     }
 
     fn supports_plugin_tools(&mut self) -> bool {
+        if let Some(own) = self.fallback.peek_own(self.key) {
+            return own.map_or_else(|| Headless::default().supports_plugin_tools(), |h| lock(&h).supports_plugin_tools());
+        }
         self.here() && lock(&self.fallback.kept).headless.get_or_insert_with(Headless::default).supports_plugin_tools()
     }
 
@@ -349,6 +530,9 @@ impl Backend for Switch {
     }
 
     fn design_path(&self) -> Option<String> {
+        if let Some(own) = self.fallback.peek_own(self.key) {
+            return own.and_then(|h| lock(&h).design_path());
+        }
         if !self.here() {
             return None;
         }
@@ -360,6 +544,14 @@ impl Backend for Switch {
     }
 
     fn notice(&self) -> Option<String> {
+        if self.fallback.peek_own(self.key).is_some() {
+            return Some(
+                "This ran in this session's own design in the server (no window; images are drawn by the server). Each MCP session has \
+                 its own here; the browser tab shows another session's, or none. Save the design to keep it: it is discarded when this \
+                 session ends or stays idle."
+                    .to_string(),
+            );
+        }
         if self.here() {
             Some(format!(
                 "No browser tab is visible, so this ran in the server's own session (no window; images are drawn by the server). The design \
@@ -372,6 +564,9 @@ impl Backend for Switch {
     }
 
     fn param_check(&self) -> ParamCheck {
+        if let Some(own) = self.fallback.peek_own(self.key) {
+            return own.map_or(ParamCheck::Off, |h| lock(&h).param_check());
+        }
         if self.here() {
             return lock(&self.fallback.kept).headless.as_ref().map_or(ParamCheck::Off, Backend::param_check);
         }
@@ -383,6 +578,9 @@ impl Backend for Switch {
     }
 
     fn design_state(&mut self) -> Option<solidcraft_mcp::DesignState> {
+        if let Some(own) = self.fallback.peek_own(self.key) {
+            return own.and_then(|h| lock(&h).design_state());
+        }
         if !self.here() {
             return None;
         }

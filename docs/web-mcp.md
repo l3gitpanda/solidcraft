@@ -178,6 +178,31 @@ app (a cached page) sends nothing and opens nothing; reload it to pick up the ne
 `"server"`). `--tab-only` turns all of this off: then a call with no visible tab fails and names
 the address to open, as before.
 
+### A design for each session
+
+By default every MCP session works on the same design: the one above, which the tab shows. Two
+agents working at once then change each other's model, and one's undo takes back the other's
+steps. With `--session-designs` (or `SOLIDCRAFT_WEB_MCP_SESSION_DESIGNS=1`), each session gets a
+design of its own instead:
+
+- **One session drives the tab.** The first session to make a call while a tab is shown, and no
+  other session drives it, becomes the tab's driver until that session ends. Its design is the
+  one above: it moves between the tab and the server as described there.
+- **Every other session works headless, on its own design.** It is made empty at the session's
+  first call, runs in the server like any call with no tab, and never moves to a tab. Tool
+  results say so. A session that already has a design of its own keeps it, even when the tab
+  becomes free: the next new session takes the tab.
+- **At most 8 are kept.** A session whose first call would make a ninth is refused, with the
+  reason, until another ends or goes idle. Calls still run one at a time.
+- **They are discarded** when their session ends (the client closes it, or the server's 32
+  sessions are full and it is the one unused longest), when the session has made no call for an
+  hour, or when the server stops. Unsaved work goes with them: save to a file under `--data` to
+  keep it. The first call after an idle discard is refused once and says what happened; the call
+  after it starts a new, empty design.
+
+`/mcp-link/status` then also shows `"session_designs"`: how many designs are kept, the limit,
+and whether a session drives the tab.
+
 ## What to expect
 
 - **The tab need not stay open, but watch it visible.** A browser pauses a hidden tab, so while

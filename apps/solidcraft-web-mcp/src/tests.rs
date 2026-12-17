@@ -52,6 +52,7 @@ fn relay_with(change: impl FnOnce(&mut Config)) -> Fixture {
             step: Duration::from_millis(10),
         },
         fallback: true,
+        session_designs: None,
     };
     change(&mut config);
     let relay = Relay::bind(config).unwrap();
@@ -514,6 +515,7 @@ fn a_relay_open_to_a_network_must_have_a_token() {
         options: solidcraft_mcp::Options::default(),
         waits: Waits::default(),
         fallback: true,
+        session_designs: None,
     };
     assert!(config("0.0.0.0:8080", None).check().unwrap_err().contains("SOLIDCRAFT_WEB_MCP_TOKEN"));
     assert!(config("0.0.0.0:8080", Some("short")).check().unwrap_err().contains("at least"));
@@ -1137,4 +1139,98 @@ fn a_design_sent_as_a_container_is_read_and_one_holding_binary_data_goes_back_as
     until("the tab to be hidden", || status(fixture.addr)["active"]["hidden"] == true);
     let measured = client.call("measure", json!({}));
     assert!(text(&measured).contains("6000"), "{measured}");
+}
+
+/// A relay where each MCP session works on a design of its own, discarded after `idle`.
+fn relay_with_own_designs(idle: Duration) -> Fixture {
+    relay_with(|config| config.session_designs = Some(idle))
+}
+
+fn session_designs(addr: SocketAddr) -> Value {
+    status(addr)["session_designs"].clone()
+}
+
+/// End a client's session, as a client does when it closes.
+fn close(client: &Client) {
+    let delete = format!("DELETE /mcp HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nMcp-Session-Id: {}", client.session);
+    assert_eq!(send(client.addr, &delete, b"").status, 204);
+}
+
+#[test]
+fn with_designs_of_their_own_two_sessions_never_see_each_others_work() {
+    let fixture = relay_with_own_designs(Duration::from_secs(3600));
+    assert_eq!(status(fixture.addr)["session_designs"], json!({"designs": 0, "limit": 8, "tab_driven": false}));
+    let mut first = Client::open(fixture.addr);
+    let mut second = Client::open(fixture.addr);
+    assert_eq!(session_designs(fixture.addr)["designs"], 0, "a design is made at a session's first call, not when it opens");
+    let made = first.call("execute", json!({"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10}}));
+    assert!(!failed(&made), "{made}");
+    assert!(text(&made).contains("this session's own design"), "the agent is told where it ran: {made}");
+    let made = second.call("execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}));
+    assert!(!failed(&made), "{made}");
+    let first_measured = text(&first.call("measure", json!({})));
+    let second_measured = text(&second.call("measure", json!({})));
+    assert!(first_measured.contains("6000"), "{first_measured}");
+    assert!(second_measured.contains("125") && !second_measured.contains("6000"), "{second_measured}");
+    assert_eq!(session_designs(fixture.addr)["designs"], 2);
+    assert_eq!(status(fixture.addr)["design"], Value::Null, "the tab's design was never touched");
+
+    // A session that ends takes its design with it; the other keeps its own.
+    close(&first);
+    until("the first session's design to be discarded", || session_designs(fixture.addr)["designs"] == 1);
+    assert!(text(&second.call("measure", json!({}))).contains("125"));
+}
+
+#[test]
+fn with_designs_of_their_own_one_session_drives_the_tab_and_the_others_work_beside_it() {
+    let fixture = relay_with_own_designs(Duration::from_secs(3600));
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    let mut driver = Client::open(fixture.addr);
+    let mut other = Client::open(fixture.addr);
+    assert!(!failed(&driver.call("execute", json!({"command": "solid.box"}))));
+    assert_eq!(tab.commands(), ["solid.box"], "the first session to call while a tab is shown drives it");
+    assert_eq!(session_designs(fixture.addr)["tab_driven"], true);
+
+    let beside = other.call("execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}));
+    assert!(!failed(&beside), "{beside}");
+    assert!(text(&beside).contains("this session's own design"), "{beside}");
+    assert_eq!(tab.commands(), ["solid.box"], "nothing of the other session reaches the tab");
+    assert!(tab.adopted.lock().unwrap().is_empty(), "nor is the tab sent its design");
+    assert_eq!(session_designs(fixture.addr)["designs"], 1);
+
+    // Once the driver ends, the tab is free again, for a session with no design of its own yet:
+    // one that has its own keeps it.
+    close(&driver);
+    until("the tab to be free", || session_designs(fixture.addr)["tab_driven"] == false);
+    let kept = other.call("measure", json!({}));
+    assert!(text(&kept).contains("125"), "{kept}");
+    assert_eq!(tab.commands(), ["solid.box"]);
+    let mut next = Client::open(fixture.addr);
+    assert!(!failed(&next.call("execute", json!({"command": "solid.box"}))));
+    assert_eq!(tab.commands(), ["solid.box", "solid.box"], "the next new session drives the tab");
+}
+
+#[test]
+fn with_designs_of_their_own_the_server_keeps_eight_and_discards_idle_ones() {
+    let idle = Duration::from_millis(1500);
+    let fixture = relay_with_own_designs(idle);
+    let mut clients: Vec<Client> = (0..crate::fallback::MAX_OWN_DESIGNS).map(|_| Client::open(fixture.addr)).collect();
+    for client in &mut clients {
+        let looked = client.call("inspect_design", json!({}));
+        assert!(!failed(&looked), "{looked}");
+    }
+    assert_eq!(session_designs(fixture.addr)["designs"], 8);
+    let mut late = Client::open(fixture.addr);
+    let refused = late.call("inspect_design", json!({}));
+    assert!(failed(&refused) && text(&refused).contains("already holds 8 designs"), "{refused}");
+
+    // Designs left idle are discarded, which makes room; their sessions are told once.
+    std::thread::sleep(idle + Duration::from_millis(200));
+    let looked = late.call("inspect_design", json!({}));
+    assert!(!failed(&looked), "room again once the others went idle: {looked}");
+    let told = clients[0].call("inspect_design", json!({}));
+    assert!(failed(&told) && text(&told).contains("was discarded after"), "{told}");
+    let looked = clients[0].call("inspect_design", json!({}));
+    assert!(!failed(&looked), "the call after that starts a new design: {looked}");
+    assert_eq!(session_designs(fixture.addr)["designs"], 2);
 }

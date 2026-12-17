@@ -144,6 +144,7 @@ fn an_agent_models_in_the_tab_and_its_files_land_on_disk() {
         options: solidcraft_mcp::Options::default(),
         waits: Waits::default(),
         fallback: true,
+        session_designs: None,
     })
     .unwrap();
     let addr = relay.local_addr().unwrap();

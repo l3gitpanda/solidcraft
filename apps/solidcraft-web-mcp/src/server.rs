@@ -68,6 +68,10 @@ pub struct Config {
     /// With no visible tab, calls run in a session of the server's own and the design is carried
     /// between it and the tab (`fallback`). Off: such a call fails and names the address to open.
     pub fallback: bool,
+    /// Each MCP session works on a design of its own in the server, discarded after this long
+    /// without a call; one session at a time drives the tab's (needs `fallback`). `None`: every
+    /// session shares the one design the tab shows.
+    pub session_designs: Option<std::time::Duration>,
 }
 
 /// Whether `host` (a `Host` header, port and all) names this computer itself.
@@ -86,6 +90,9 @@ fn origin_host(origin: &str) -> Option<&str> {
 impl Config {
     /// Refuse a configuration that would leave MCP open to a network.
     pub fn check(&self) -> Result<(), String> {
+        if self.session_designs.is_some() && !self.fallback {
+            return Err("designs of their own live in the server's own sessions: --session-designs cannot go with --tab-only".into());
+        }
         let listens_locally = self.listen.rsplit_once(':').is_some_and(|(host, _)| loopback_host(host));
         match &self.token {
             Some(token) if token.len() < MIN_TOKEN_LEN => {
@@ -150,7 +157,13 @@ impl Relay {
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         let hub = Arc::new(Hub::default());
         let url = config.url.clone().unwrap_or_else(|| format!("http://{address}/"));
-        let fallback = config.fallback.then(|| Arc::new(Fallback::new(hub.clone(), config.folders.clone(), config.waits.file, config.waits.step)));
+        let fallback = config.fallback.then(|| {
+            let fallback = Fallback::new(hub.clone(), config.folders.clone(), config.waits.file, config.waits.step);
+            Arc::new(match config.session_designs {
+                Some(idle) => fallback.with_session_designs(idle),
+                None => fallback,
+            })
+        });
         let sessions = Sessions::new(Settings {
             hub: hub.clone(),
             fallback: fallback.clone(),
@@ -272,6 +285,9 @@ impl Shared {
                 // Where the agents' design is: in a tab, in the server's own session, or nowhere yet.
                 if let Some(fallback) = &self.fallback {
                     status["design"] = fallback.status();
+                    if let Some(own) = fallback.own_status() {
+                        status["session_designs"] = own;
+                    }
                 }
                 write_response(output, &Response::json(200, &status).with("Cache-Control", "no-store"), head_only)
             }
