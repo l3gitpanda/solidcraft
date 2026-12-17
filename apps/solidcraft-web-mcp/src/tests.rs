@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::backend::Waits;
+use crate::fallback::Fallback;
 use crate::sync::digest;
 use crate::ws::testing::{read_server_frame, write_client_frame, write_client_text};
 use crate::{Config, Relay};
@@ -24,6 +26,7 @@ const TOKEN: &str = "a-token-long-enough-for-the-relay-0123456789";
 struct Fixture {
     addr: SocketAddr,
     data: PathBuf,
+    fallback: Option<Arc<Fallback>>,
     _site: tempfile::TempDir,
     _data: tempfile::TempDir,
 }
@@ -57,8 +60,9 @@ fn relay_with(change: impl FnOnce(&mut Config)) -> Fixture {
     change(&mut config);
     let relay = Relay::bind(config).unwrap();
     let addr = relay.local_addr().unwrap();
+    let fallback = relay.fallback();
     relay.spawn().unwrap();
-    Fixture { addr, data, _site: site, _data: data_dir }
+    Fixture { addr, data, fallback, _site: site, _data: data_dir }
 }
 
 fn relay() -> Fixture {
@@ -1146,6 +1150,23 @@ fn relay_with_own_designs(idle: Duration) -> Fixture {
     relay_with(|config| config.session_designs = Some(idle))
 }
 
+/// The idle time of the tests' relays: never reached, so nothing depends on how fast they run.
+const LONG_IDLE: Duration = Duration::from_secs(3600);
+
+/// Go on as if every session with no call in progress had been idle for the whole idle time.
+fn go_idle(fixture: &Fixture) {
+    fixture.fallback.as_ref().unwrap().discard_idle_for(Duration::ZERO);
+}
+
+fn list_tools(client: &Client) {
+    let listed = client.post(&json!({"jsonrpc": "2.0", "id": "list", "method": "tools/list"})).json();
+    assert!(!listed["result"]["tools"].as_array().unwrap().is_empty(), "{listed}");
+}
+
+fn box_call() -> Value {
+    json!({"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10}})
+}
+
 fn session_designs(addr: SocketAddr) -> Value {
     status(addr)["session_designs"].clone()
 }
@@ -1212,8 +1233,7 @@ fn with_designs_of_their_own_one_session_drives_the_tab_and_the_others_work_besi
 
 #[test]
 fn with_designs_of_their_own_the_server_keeps_eight_and_discards_idle_ones() {
-    let idle = Duration::from_millis(1500);
-    let fixture = relay_with_own_designs(idle);
+    let fixture = relay_with_own_designs(LONG_IDLE);
     let mut clients: Vec<Client> = (0..crate::fallback::MAX_OWN_DESIGNS).map(|_| Client::open(fixture.addr)).collect();
     for client in &mut clients {
         let looked = client.call("inspect_design", json!({}));
@@ -1225,12 +1245,172 @@ fn with_designs_of_their_own_the_server_keeps_eight_and_discards_idle_ones() {
     assert!(failed(&refused) && text(&refused).contains("already holds 8 designs"), "{refused}");
 
     // Designs left idle are discarded, which makes room; their sessions are told once.
-    std::thread::sleep(idle + Duration::from_millis(200));
+    go_idle(&fixture);
     let looked = late.call("inspect_design", json!({}));
     assert!(!failed(&looked), "room again once the others went idle: {looked}");
     let told = clients[0].call("inspect_design", json!({}));
     assert!(failed(&told) && text(&told).contains("was discarded after"), "{told}");
+    assert!(!text(&told).contains("This ran in"), "nothing ran: {told}");
     let looked = clients[0].call("inspect_design", json!({}));
     assert!(!failed(&looked), "the call after that starts a new design: {looked}");
     assert_eq!(session_designs(fixture.addr)["designs"], 2);
+}
+
+#[test]
+fn the_status_can_be_asked_for_while_sessions_with_designs_of_their_own_call() {
+    let fixture = relay_with_own_designs(LONG_IDLE);
+    let addr = fixture.addr;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done, finished) = std::sync::mpsc::channel();
+    let pollers: Vec<_> = (0..3)
+        .map(|_| {
+            let (stop, done) = (stop.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    assert!(session_designs(addr).is_object());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                done.send("status").unwrap();
+            })
+        })
+        .collect();
+    for _ in 0..2 {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut client = Client::open(addr);
+            for _ in 0..40 {
+                let looked = client.call("inspect_design", json!({}));
+                assert!(!failed(&looked), "{looked}");
+            }
+            done.send("calls").unwrap();
+        });
+    }
+    // Waited for with a limit, and not joined: a deadlock fails the test rather than hangs it.
+    let limit = Duration::from_secs(25);
+    for _ in 0..2 {
+        assert_eq!(finished.recv_timeout(limit), Ok("calls"), "the sessions' calls did not finish");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for _ in &pollers {
+        assert_eq!(finished.recv_timeout(limit), Ok("status"), "the status was not answered");
+    }
+}
+
+#[test]
+fn listing_tools_makes_no_design_and_leaves_the_tab_to_be_driven() {
+    let fixture = relay_with_own_designs(LONG_IDLE);
+    let mut client = Client::open(fixture.addr);
+    list_tools(&client);
+    for (tool, arguments) in [("find_commands", json!({"query": "box"})), ("skill_reference", json!({"skill": "solidcraft-modeling"}))] {
+        let read = client.call(tool, arguments);
+        assert!(!failed(&read), "{read}");
+        assert!(!text(&read).contains("This ran in"), "{tool} runs in no design: {read}");
+    }
+    assert_eq!(session_designs(fixture.addr), json!({"designs": 0, "limit": 8, "tab_driven": false}));
+
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    list_tools(&client);
+    assert_eq!(session_designs(fixture.addr)["tab_driven"], false, "nor does listing take the tab");
+    assert!(!failed(&client.call("execute", box_call())));
+    assert_eq!(tab.commands(), ["solid.box"], "the session still drives the tab");
+    assert_eq!(session_designs(fixture.addr), json!({"designs": 0, "limit": 8, "tab_driven": true}));
+}
+
+#[test]
+fn a_discarded_design_is_told_by_the_next_tool_call_and_never_replaced_by_the_tabs() {
+    // A plain call, and one whose first look at the design passes over errors.
+    for delta in [false, true] {
+        let fixture = relay_with_own_designs(LONG_IDLE);
+        let mut client = Client::open(fixture.addr);
+        assert!(!failed(&client.call("execute", box_call())));
+        go_idle(&fixture);
+        assert_eq!(session_designs(fixture.addr)["designs"], 0);
+        // A person's tab, free to be driven.
+        let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+
+        list_tools(&client);
+        let looked_up = client.call("find_commands", json!({"query": "box"}));
+        assert!(!failed(&looked_up), "a call that needs no design is not refused: {looked_up}");
+        let mut again = box_call();
+        again["delta"] = json!(delta);
+        let told = client.call("execute", again);
+        assert!(failed(&told) && text(&told).contains("was discarded after"), "delta {delta}: {told}");
+        assert_eq!(session_designs(fixture.addr)["designs"], 0, "nothing ran");
+
+        let looked = client.call("inspect_design", json!({}));
+        assert!(!failed(&looked), "told once: {looked}");
+        assert!(text(&looked).contains("this session's own design"), "{looked}");
+        assert!(reply(&looked)["timeline"].as_array().is_some_and(Vec::is_empty), "new and empty: {looked}");
+        assert_eq!(session_designs(fixture.addr), json!({"designs": 1, "limit": 8, "tab_driven": false}));
+        assert!(tab.commands().is_empty(), "{:?}", tab.commands());
+    }
+}
+
+#[test]
+fn an_idle_driver_gives_up_the_tab_and_is_told_when_another_took_it() {
+    let fixture = relay_with_own_designs(LONG_IDLE);
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    let mut first = Client::open(fixture.addr);
+    assert!(!failed(&first.call("execute", box_call())));
+    go_idle(&fixture);
+    assert_eq!(session_designs(fixture.addr)["tab_driven"], false);
+    // Nobody took it: the first session goes on where it was.
+    assert!(!failed(&first.call("execute", box_call())));
+    assert_eq!(tab.commands().len(), 2);
+
+    go_idle(&fixture);
+    let mut second = Client::open(fixture.addr);
+    assert!(!failed(&second.call("execute", box_call())));
+    assert_eq!(tab.commands().len(), 3, "the tab was free for another session");
+    let told = first.call("execute", box_call());
+    assert!(failed(&told) && text(&told).contains("another session has driven the browser tab's design"), "{told}");
+    let own = first.call("execute", box_call());
+    assert!(!failed(&own) && text(&own).contains("this session's own design"), "{own}");
+    assert_eq!(tab.commands().len(), 3, "{:?}", tab.commands());
+}
+
+#[test]
+fn a_design_in_use_is_not_idle() {
+    let fixture = relay_with_own_designs(LONG_IDLE);
+    // The tab answers the command when the test says so.
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    let tab = FakeTab::carrying(
+        &fixture,
+        Box::new(move |method, _, _| {
+            if method == "engine.execute" {
+                let _ = answered.recv_timeout(Duration::from_secs(10));
+            }
+            ok(json!({}))
+        }),
+    );
+    let mut driver = Client::open(fixture.addr);
+    let calling = std::thread::spawn(move || driver.call("execute", box_call()));
+    until("the call to reach the tab", || !tab.commands().is_empty());
+    go_idle(&fixture);
+    assert_eq!(session_designs(fixture.addr)["tab_driven"], true, "a call is in progress");
+    answer.send(()).unwrap();
+    assert!(!failed(&calling.join().unwrap()));
+    go_idle(&fixture);
+    assert_eq!(session_designs(fixture.addr)["tab_driven"], false);
+}
+
+#[test]
+fn a_full_session_table_closes_sessions_without_a_design_first() {
+    let fixture = relay_with_own_designs(LONG_IDLE);
+    let tab = FakeTab::carrying(&fixture, Box::new(|_, _, _| ok(json!({}))));
+    // The oldest sessions: one drives the tab, one has a design of its own, one has nothing.
+    let mut driver = Client::open(fixture.addr);
+    assert!(!failed(&driver.call("execute", box_call())));
+    let mut owner = Client::open(fixture.addr);
+    assert!(!failed(&owner.call("execute", box_call())));
+    let empty = Client::open(fixture.addr);
+    for _ in 0..40 {
+        Client::open(fixture.addr);
+    }
+    assert_eq!(status(fixture.addr)["sessions"], 32);
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    assert_eq!(empty.post(&ping).status, 404, "the one with nothing to lose gave way");
+    assert!(text(&owner.call("measure", json!({}))).contains("6000"), "the design is kept");
+    assert!(!failed(&driver.call("execute", box_call())));
+    assert_eq!(tab.commands().len(), 2, "the driver still drives");
 }

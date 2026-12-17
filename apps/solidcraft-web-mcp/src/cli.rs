@@ -23,7 +23,8 @@ solidcraft-web-mcp: serve the SolidCraft web app, with MCP over HTTP for the tab
   --tab-only            with no visible tab, a call fails and names the address to open; by default it runs in a
                         session of the server's own, and the design moves to the tab when one is opened
   --session-designs     each MCP session works on a design of its own in the server (at most 8, each discarded when
-                        its session ends or makes no call for an hour); one session at a time drives the visible tab
+                        its session ends or makes no call for an hour); one session at a time drives the visible tab,
+                        and gives it up the same way
   --compact, --structured   as solidcraft-cli mcp takes them
   --healthcheck         ask the server listening at --listen whether it is up; exit 0 when it is
 

@@ -98,6 +98,7 @@ options; each has an environment variable:
 | `--allow-origin ORIGIN` | `SOLIDCRAFT_WEB_MCP_ORIGINS` (comma-separated) | Origins allowed besides the server's own |
 | `--open-link` | `SOLIDCRAFT_WEB_MCP_OPEN_LINK=1` | Tabs link without the token |
 | `--tab-only` | `SOLIDCRAFT_WEB_MCP_TAB_ONLY=1` | With no visible tab, calls fail instead of running in the server |
+| `--session-designs` | `SOLIDCRAFT_WEB_MCP_SESSION_DESIGNS=1` | Each MCP session works on a design of its own ([below](#a-design-for-each-session)); cannot go with `--tab-only` |
 | | `SOLIDCRAFT_WEB_MCP_TOKEN` | The token; required when listening beyond this computer |
 
 ## Who may connect
@@ -185,20 +186,30 @@ agents working at once then change each other's model, and one's undo takes back
 steps. With `--session-designs` (or `SOLIDCRAFT_WEB_MCP_SESSION_DESIGNS=1`), each session gets a
 design of its own instead:
 
-- **One session drives the tab.** The first session to make a call while a tab is shown, and no
-  other session drives it, becomes the tab's driver until that session ends. Its design is the
+- **One session drives the tab.** The first session to make a tool call while a tab is shown, and
+  no other session drives it, becomes the tab's driver until that session ends. Its design is the
   one above: it moves between the tab and the server as described there.
+- **An idle driver gives the tab up** after an hour without a call, so a client that crashed does
+  not keep it. If no other session has taken the tab by the driver's next call, it simply carries
+  on there. If one has, that call is refused once and says so, and the call after it starts a
+  new, empty design of the session's own.
 - **Every other session works headless, on its own design.** It is made empty at the session's
-  first call, runs in the server like any call with no tab, and never moves to a tab. Tool
+  first tool call, runs in the server like any call with no tab, and never moves to a tab. Tool
   results say so. A session that already has a design of its own keeps it, even when the tab
-  becomes free: the next new session takes the tab.
+  becomes free: the next new session takes the tab. Listing the tools, looking up commands or
+  reading the bundled skills makes no design and does not take the tab.
 - **At most 8 are kept.** A session whose first call would make a ninth is refused, with the
-  reason, until another ends or goes idle. Calls still run one at a time.
-- **They are discarded** when their session ends (the client closes it, or the server's 32
-  sessions are full and it is the one unused longest), when the session has made no call for an
-  hour, or when the server stops. Unsaved work goes with them: save to a file under `--data` to
-  keep it. The first call after an idle discard is refused once and says what happened; the call
-  after it starts a new, empty design.
+  reason, until another ends or goes idle. Calls run one at a time within a session; different
+  sessions' calls can run at the same time, each on its own design, beside the driver's.
+- **They are discarded** when their session ends, when the session has made no call for an hour
+  (counted from the end of its last call, never during one), or when the server stops. Unsaved
+  work goes with them: save to a file under `--data` to keep it.
+- **An idle discard is told once.** The session's next tool call that needs the design is refused
+  and says what happened; nothing of it runs. The call after it starts a new, empty design of the
+  session's own, never the one in the tab.
+- **Sessions with work are the last to go.** The server keeps 32 sessions. When one more opens, a
+  session with no design, which does not drive the tab, is closed first (the one unused longest);
+  one with a design goes only when there is no other.
 
 `/mcp-link/status` then also shows `"session_designs"`: how many designs are kept, the limit,
 and whether a session drives the tab.
@@ -221,7 +232,9 @@ and whether a session drives the tab.
   `pending` tool waits for its result, as with the desktop app. A request cannot be cancelled
   once the tab has it: the page has one thread.
 - **Several agents** may connect at once (each MCP session has its own server state), but they
-  share the one design in the tab, one request at a time.
+  share the one design in the tab, one request at a time. With `--session-designs` only one
+  session drives the tab, and each of the others has a design of its own
+  ([above](#a-design-for-each-session)).
 
 ## Keeping up with upstream
 

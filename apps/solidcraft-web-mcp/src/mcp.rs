@@ -20,11 +20,12 @@ use solidcraft_engine::io::vfs::PathScope;
 use solidcraft_mcp::Options;
 
 use crate::backend::{TabBackend, Waits};
-use crate::fallback::{Fallback, Switch};
+use crate::fallback::{Fallback, Seat, Switch};
 use crate::http::{Request, Response, head, write_response};
 use crate::hub::Hub;
 
-/// The most sessions kept; the one unused longest gives way to a new one.
+/// The most sessions kept. The one unused longest gives way to a new one; when sessions have
+/// designs of their own, one that has a design or drives the tab does so only when all do.
 const MAX_SESSIONS: usize = 32;
 /// The most messages one session may have waiting for its server.
 const MAX_QUEUED: usize = 64;
@@ -53,6 +54,8 @@ struct Session {
     /// The JSON-RPC ids of the message the server is handling now.
     current: Arc<Mutex<Vec<Value>>>,
     used: Instant,
+    /// Its place with the fallback ([`Fallback::holding`]), when there is one.
+    seat: Option<u64>,
 }
 
 /// What every session's server is made with.
@@ -125,13 +128,16 @@ impl Sessions {
         let queued = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let current = Arc::new(Mutex::new(Vec::new()));
+        // Given up when the worker ends, or at once if its thread cannot be had.
+        let seat = self.settings.fallback.clone().map(Seat::new);
+        let seat_key = seat.as_ref().map(Seat::key);
         let worker = Worker {
             inbox,
             queued: queued.clone(),
             cancel: cancel.clone(),
             current: current.clone(),
             hub: self.settings.hub.clone(),
-            fallback: self.settings.fallback.clone(),
+            seat,
             url: self.settings.url.clone(),
             scope: self.settings.scope.clone(),
             folders: self.settings.folders.clone(),
@@ -140,12 +146,15 @@ impl Sessions {
         };
         std::thread::Builder::new().name("mcp-session".into()).spawn(move || worker.run()).ok()?;
         let mut open = lock(&self.open);
-        if open.len() >= MAX_SESSIONS
-            && let Some(oldest) = open.iter().min_by_key(|(_, s)| s.used).map(|(id, _)| id.clone())
-        {
-            open.remove(&oldest);
+        if open.len() >= MAX_SESSIONS {
+            // First one with no design to lose, then the one unused longest.
+            let holding = self.settings.fallback.as_ref().map(|f| f.holding()).unwrap_or_default();
+            let holds = |s: &Session| s.seat.is_some_and(|key| holding.contains(&key));
+            if let Some(oldest) = open.iter().min_by_key(|(_, s)| (holds(s), s.used)).map(|(id, _)| id.clone()) {
+                open.remove(&oldest);
+            }
         }
-        open.insert(id.clone(), Session { jobs, queued, cancel, current, used: Instant::now() });
+        open.insert(id.clone(), Session { jobs, queued, cancel, current, used: Instant::now(), seat: seat_key });
         Some(id)
     }
 
@@ -281,7 +290,8 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     current: Arc<Mutex<Vec<Value>>>,
     hub: Arc<Hub>,
-    fallback: Option<Arc<Fallback>>,
+    /// The session's place with the fallback, when calls may run in the server.
+    seat: Option<Seat>,
     url: String,
     scope: Option<PathScope>,
     folders: Vec<std::path::PathBuf>,
@@ -295,8 +305,8 @@ impl Worker {
         let events: Arc<Mutex<Option<Sender<Event>>>> = Arc::default();
         let notifier = events.clone();
         let tab = TabBackend::new(self.hub, self.url.clone(), self.cancel.clone()).with_waits(self.waits).with_folders(self.folders);
-        let backend: Box<dyn solidcraft_mcp::Backend> = match self.fallback {
-            Some(fallback) => Box::new(Switch::new(tab, fallback, self.url)),
+        let backend: Box<dyn solidcraft_mcp::Backend> = match self.seat {
+            Some(seat) => Box::new(Switch::new(tab, seat, self.url)),
             None => Box::new(tab),
         };
         let mut server =

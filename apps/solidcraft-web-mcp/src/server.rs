@@ -185,10 +185,16 @@ impl Relay {
         self.shared.hub.clone()
     }
 
+    /// The server's own sessions, for a test to let their designs go idle without waiting.
+    #[cfg(test)]
+    pub(crate) fn fallback(&self) -> Option<Arc<Fallback>> {
+        self.shared.fallback.clone()
+    }
+
     /// Serve until the listener fails.
     pub fn run(self) -> std::io::Result<()> {
-        let hub = self.shared.hub.clone();
-        std::thread::Builder::new().name("tab-pings".into()).spawn(move || ping_tabs(&hub))?;
+        let (hub, fallback) = (self.shared.hub.clone(), self.shared.fallback.clone());
+        std::thread::Builder::new().name("tab-pings".into()).spawn(move || ping_tabs(&hub, fallback.as_deref()))?;
         for stream in self.listener.incoming() {
             // A connection that failed to arrive is the client's loss; the next one is served.
             let Ok(stream) = stream else { continue };
@@ -219,10 +225,14 @@ impl Relay {
 }
 
 /// Ping every linked tab now and then: a tab whose socket takes no ping is gone, and one that
-/// answers none runs into its reader's silence limit.
-fn ping_tabs(hub: &Hub) {
+/// answers none runs into its reader's silence limit. Designs of sessions idle too long are
+/// discarded on the same beat, so their memory is freed with nobody calling.
+fn ping_tabs(hub: &Hub, fallback: Option<&Fallback>) {
     loop {
         std::thread::sleep(PING_EVERY);
+        if let Some(fallback) = fallback {
+            fallback.discard_idle();
+        }
         for (tab, writer) in hub.writers() {
             let mut socket = writer.lock().unwrap_or_else(PoisonError::into_inner);
             if ws::write_ping(&mut *socket).is_err() {

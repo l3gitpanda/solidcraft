@@ -31,6 +31,8 @@ services:
       SOLIDCRAFT_WEB_MCP_TOKEN: "${SOLIDCRAFT_WEB_MCP_TOKEN:?set SOLIDCRAFT_WEB_MCP_TOKEN, for example to the output of: openssl rand -hex 32}"
       SOLIDCRAFT_WEB_MCP_URL: "${SOLIDCRAFT_WEB_MCP_URL:-}"
       SOLIDCRAFT_WEB_MCP_ORIGINS: "${SOLIDCRAFT_WEB_MCP_ORIGINS:-}"
+      # 1: each MCP session works on a design of its own (docs/web-mcp.md, "A design for each session").
+      SOLIDCRAFT_WEB_MCP_SESSION_DESIGNS: "${SOLIDCRAFT_WEB_MCP_SESSION_DESIGNS:-}"
     ports:
       - "${SOLIDCRAFT_PORT:-8080}:8080"
     volumes:
