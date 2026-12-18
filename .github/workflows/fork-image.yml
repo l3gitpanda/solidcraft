@@ -48,14 +48,18 @@ jobs:
           # The runner's second disk (/mnt) has the room; the root disk is the fallback.
           swapfile=/mnt/swapfile
           avail="$(df --output=avail -BG /mnt 2>/dev/null | tail -1 | tr -dc 0-9)"
-          if [ "${avail:-0}" -lt 30 ]; then swapfile=/swapfile; fi
-          sudo fallocate -l 24G "$swapfile"
+          if [ "${avail:-0}" -lt 54 ]; then swapfile=/swapfile; fi
+          # 48G: 24G was enough up to 0.61.0; the 0.67.0 build lost its runner, most likely to memory.
+          sudo fallocate -l 48G "$swapfile"
           sudo chmod 600 "$swapfile"
           sudo mkswap "$swapfile"
           sudo swapon "$swapfile"
           free -g
       - name: Record memory use while the job runs
         run: |
+          # When memory runs out, the kernel kills a build process, not the runner: the job then
+          # fails with an error and this step's peak in the summary, instead of "lost communication".
+          for pid in $(pgrep -f 'Runner\.(Listener|Worker)'); do echo -1000 | sudo tee "/proc/$pid/oom_score_adj" >/dev/null || true; done
           # shellcheck disable=SC2016  # expanded by the inner bash, on purpose
           nohup bash -c 'peak=0; while sleep 5; do used=$(free -m | awk "/^Mem:/{m=\$3} /^Swap:/{s=\$3} END{print m+s}"); [ "$used" -gt "$peak" ] && peak=$used && echo "$peak" >"$RUNNER_TEMP/peak-mib"; done' >/dev/null 2>&1 &
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,4 +121,4 @@ jobs:
             if [ "$EVENT" = pull_request ]; then echo "Built and tested; not published (pull request)."; else echo "Tags:"; while read -r tag; do echo "- $tag"; done <<<"$TAGS"; fi
             echo
             docker image ls solidcraft-web-mcp:test --format 'Image size: {{.Size}}' 2>/dev/null || true
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
